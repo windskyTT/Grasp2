@@ -34,7 +34,7 @@ def object_lift( #物体抬升奖励
     """物体中心相对初始位置的升高量 h (m) 的奖励: (num_envs,)，范围 [0, 1]。
 
     0 < h < min_lift：partial_ratio * h / min_lift，连续引导往上抬；h >= min_lift：1（总奖励）。
-    min_lift 应大于物体在桌面上翻倒、斜立时中心能升高的最大值（HOPE 物体为 3.3 cm）。
+    min_lift 应大于物体在桌面上翻倒、斜立时中心能升高的最大值（HOPE 物体为 3.3 cm，YCB + UniDex 物体约 3.6 cm，tank 竖起）。
     """
     lift = object_lift_height(env, object_cfg)
     return torch.where(lift >= min_lift, 1.0, partial_ratio * (lift / min_lift).clamp(0.0, 1.0))

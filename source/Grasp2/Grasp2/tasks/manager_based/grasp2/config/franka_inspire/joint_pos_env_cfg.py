@@ -35,12 +35,24 @@ from Grasp2.robots.frank_inspire import (  # isort: skip
 # 由 assets/robots/build_franka_inspire_urdf.py --mount demograsp 生成。
 FRANKA_INSPIRE_DG_USD_PATH = FRANKA_INSPIRE_USD_PATH.replace("franka_inspire/franka_inspire.usd", "franka_inspire_dg/franka_inspire_dg.usd")
 
-# 抓取物体：assets/objects/hope 下的 12 个物体（assets 目录位于 USD 路径的上三级）
-HOPE_DIR = str(Path(FRANKA_INSPIRE_USD_PATH).parents[2] / "objects/hope")
-HOPE_OBJECTS = [
-    "bbq_sauce_bottle", "ketchup_bottle", "macaroni_and_cheese", "canned_peaches", "canned_mushrooms", "mustard_bottle",
-    "cream_cheese", "mayonnaise_bottle", "butter", "ranch_dressing", "raisin_box", "canned_tuna",
-]
+# 抓取物体：assets/objects/ycb_unidex 下的 12 个物体（assets 目录位于 USD 路径的上三级），<物体>/<物体>.usd。
+# 顺序按 docs/数据集.png 中 YCB + UniDex 一栏从左到右、从上到下。
+# 值为碰撞凸块数（按形状定，1~8）：1 = 单个凸包；> 1 = 凸分解最多这么多块。括号内为 网格体积 / 凸包体积。
+YCB_UNIDEX_DIR = str(Path(FRANKA_INSPIRE_USD_PATH).parents[2] / "objects/ycb_unidex")
+YCB_UNIDEX_OBJECTS = {
+    "soft_scrub": 3,   # 瓶子 10×7×25 cm（0.91）：瓶身、瓶肩、细瓶颈
+    "030_fork": 4,     # 叉子 20×2.7×1.6 cm（0.46）：细长柄、叉齿
+    "015_peach": 1,    # 桃子 6 cm（0.99）：近似球
+    "065-a_cups": 8,   # 杯子 5.7×5.7×6.2 cm（0.19）：空心，杯壁分块，否则变成实心圆柱
+    "014_lemon": 1,    # 柠檬 6×6×5 cm（0.99）：近似椭球
+    "coffee_can": 1,   # 咖啡罐 10×10×14 cm（0.92）：圆柱
+    "tank": 4,         # 坦克 7×14×7 cm（0.58）：车身、履带、炮塔、炮管
+    "pillow": 2,       # 枕头 11×4×5 cm（0.90）：鼓起，边角内凹
+    "teddy_bear": 6,   # 玩具熊 10×9×13 cm（0.53）：身体、头、四肢
+    "cuboid": 1,       # 长方体 5×5×14 cm（1.00）
+    "package_box": 1,  # 书本形盒子 10×4×12 cm（0.91）
+    "human": 6,        # T 字人偶 20×4×20 cm（0.25）：躯干、头、双臂、双腿
+}
 
 # 机械臂初始关节角（按 docs/L形_insprie.png）：肩后仰、肘在底座后上方、前臂向前伸展；
 # j3=j5=0 且 j6=j2-j4，panda_link8 的 z 轴竖直向下——手掌朝下、手指水平朝前，抓握中心约在 (0.55, 0, 0.43) m。
@@ -137,13 +149,13 @@ class FrankaInspireCubeLiftEnvCfg(LiftEnvCfg):
             clip={".*": (-0.05, 0.05)},
         )
 
-        # 物体：HOPE 的 12 个物体（RoboLab USD），按环境序号轮流分配，每个环境固定一个。
+        # 物体：YCB + UniDex 的 12 个物体，按环境序号轮流分配（环境 i 为第 i % 12 个），每个环境固定一个。
         # 高度由 startup 事件 set_object_rest_height 按各物体半高设置；质量和摩擦用 USD 自带的值。
         self.scene.object = RigidObjectCfg(
             prim_path="{ENV_REGEX_NS}/Object",
             init_state=RigidObjectCfg.InitialStateCfg(pos=[0.5, 0, 0.1], rot=[1, 0, 0, 0]),
             spawn=MultiUsdFileCfg(
-                usd_path=[f"{HOPE_DIR}/{name}.usd" for name in HOPE_OBJECTS],
+                usd_path=[f"{YCB_UNIDEX_DIR}/{name}/{name}.usd" for name in YCB_UNIDEX_OBJECTS],
                 random_choice=False,
                 activate_contact_sensors=True,  # 供 finger_object_contact 传感器使用
                 rigid_props=RigidBodyPropertiesCfg(
@@ -157,9 +169,12 @@ class FrankaInspireCubeLiftEnvCfg(LiftEnvCfg):
             ),
         )
         self.scene.replicate_physics = False  # 各环境物体不同，不能复制物理场景
-        # RoboLab 的碰撞最多分解为 256 个凸块，GPU 接触缓冲区会溢出且很慢；HOPE 物体接近凸形，启动前改为单个凸包（不改 USD 文件）
+        # USD 中的碰撞为凸分解，最多 32 块（RoboLab 的 coffee_can、soft_scrub 为 256 块），GPU 接触缓冲区会溢出且很慢；
+        # 启动前按 YCB_UNIDEX_OBJECTS 改为 1~8 块（不改 USD 文件）
         self.events.set_object_collision = EventTerm(
-            func=mdp.set_object_collision_approximation, mode="prestartup", params={"approximation": "convexHull"}
+            func=mdp.set_object_collision_approximation,
+            mode="prestartup",
+            params={"max_convex_hulls": list(YCB_UNIDEX_OBJECTS.values())},
         )
         self.events.set_object_rest_height = EventTerm(func=mdp.set_object_rest_height, mode="startup")
 

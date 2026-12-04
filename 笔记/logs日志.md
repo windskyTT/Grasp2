@@ -153,4 +153,15 @@
   - 按物体成功率（括号内为最大升高 > 10 cm）：tuna 89.2%（90.0%）、ranch 88.3%（95.8%）、bbq 86.7%（99.2%）、peaches 85.8%（96.7%）、mushrooms 75.0%（83.3%）、ketchup 74.2%（89.2%）、raisin 59.2%（64.2%）、mayo 52.5%（70.8%）、macaroni 50.9%（55.0%）、cream_cheese 41.6%（45.0%）、butter 33.4%（39.1%）、mustard 11.7%（17.5%）。
   - 竖高瓶子 mustard 和扁盒子 butter、cream_cheese、macaroni 最差，主要是没抓起来而不是抬起后掉落；mayo、ketchup、bbq 抬起后掉落最多（两项相差 12~18 个百分点）。
 ### 修改内容
-（待定）
+相对 2026-12-03_21-59-12：
+- 更换数据集：HOPE 的 12 个物体 → YCB + UniDex 的 12 个物体（`assets/objects/ycb_unidex/<物体>/<物体>.usd`），环境 i 为第 i % 12 个，顺序按 `docs/数据集.png` 中 YCB + UniDex 一栏从左到右、从上到下。
+- 碰撞凸块数按形状定为 1~8（1 = 单个凸包，> 1 = 凸分解最多这么多块，每块 ≤ 32 个顶点）；括号内为尺寸、网格体积 / 凸包体积：
+  - soft_scrub 3（10×7×25 cm，0.91，瓶身、瓶肩、瓶颈）、030_fork 4（20×2.7×1.6 cm，0.46）、015_peach 1（6 cm，0.99）、065-a_cups 8（5.7×5.7×6.2 cm，0.19，空心杯壁分块）；
+  - 014_lemon 1（6×6×5 cm，0.99）、coffee_can 1（10×10×14 cm，0.92）、tank 4（7×14×7 cm，0.58）、pillow 2（11×4×5 cm，0.90）；
+  - teddy_bear 6（10×9×13 cm，0.53）、cuboid 1（5×5×14 cm，1.00）、package_box 1（10×4×12 cm，0.91）、human 6（20×4×20 cm，0.25，T 字姿势）。
+  - 原来所有 HOPE 物体统一改为单个凸包；USD 中为凸分解最多 32 块（coffee_can、soft_scrub 来自 RoboLab，为 256 块），均不改 USD 文件。
+- `mdp/events.py`：`set_object_collision_approximation` 的参数 `approximation`（统一近似方式）改为 `max_convex_hulls`（按物体的凸块数列表，由 prim 路径中的环境序号取第 i % n 个）。
+- `config/franka_inspire/joint_pos_env_cfg.py`：`HOPE_DIR` / `HOPE_OBJECTS` 替换为 `YCB_UNIDEX_DIR` / `YCB_UNIDEX_OBJECTS`（{物体名: 凸块数}），物体 `usd_path` 和碰撞事件参数随之修改。
+- `lift_env_cfg.py`、`mdp/rewards.py`：只改注释（目标范围按 HOPE 物体高度定；YCB + UniDex 翻倒时中心最多升高约 3.6 cm，`min_lift` 0.10 仍够）。
+- 物体质量和摩擦用 USD 自带的值：多数 0.013~0.12 kg，coffee_can 0.297 kg；soft_scrub 的 USD 质量为 0，由 PhysX 按碰撞体积算出 1.5 kg。物体中心离桌面 0.8~12.5 cm（原 HOPE 中心高 0.074 m）。
+- 冒烟测试（24 个环境）：各环境物体与凸块数正确，观测 132 维不变；零动作 100 步后物体静止（最大速度 0.009 m/s），中心比设定高度低 0.3~0.6 cm（pillow 1.25 cm）；训练 2 轮正常。

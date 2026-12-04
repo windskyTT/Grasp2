@@ -33,14 +33,30 @@ def set_object_rest_height(
 def set_object_collision_approximation(
     env: ManagerBasedRLEnv,
     env_ids: torch.Tensor | None,
-    approximation: str,
+    max_convex_hulls: list[int],
     object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
 ):
-    """设置各环境物体网格的碰撞近似方式，如 "convexHull"（prestartup 事件，要求 replicate_physics=False）。"""
-    from pxr import Sdf, Usd, UsdPhysics
+    """按物体设置碰撞凸块数（prestartup 事件，要求 replicate_physics=False，不改 USD 文件）。
 
+    MultiUsdFileCfg(random_choice=False) 中环境 i 的物体为 usd_path[i % n]，其凸块数为 max_convex_hulls[i % n]：
+    1 用单个凸包（convexHull）；> 1 用凸分解（convexDecomposition），最多 max_convex_hulls 块，
+    每块 <= 32 个顶点（GPU 碰撞要求凸包面数 <= 64）。
+    """
+    import re
+
+    from pxr import PhysxSchema, Sdf, Usd, UsdPhysics
+
+    n = len(max_convex_hulls)
     with Sdf.ChangeBlock():
         for root in sim_utils.find_matching_prims(env.scene[object_cfg.name].cfg.prim_path):
+            hulls = max_convex_hulls[int(re.search(r"/env_(\d+)/", str(root.GetPath())).group(1)) % n]
             for prim in Usd.PrimRange(root):
-                if prim.HasAPI(UsdPhysics.MeshCollisionAPI):
-                    prim.GetAttribute("physics:approximation").Set(approximation)
+                if not prim.HasAPI(UsdPhysics.MeshCollisionAPI):
+                    continue
+                if hulls == 1:
+                    prim.GetAttribute("physics:approximation").Set("convexHull")
+                else:
+                    prim.GetAttribute("physics:approximation").Set("convexDecomposition")
+                    cd = PhysxSchema.PhysxConvexDecompositionCollisionAPI.Apply(prim)
+                    cd.CreateMaxConvexHullsAttr().Set(hulls)
+                    cd.CreateHullVertexLimitAttr().Set(32)
