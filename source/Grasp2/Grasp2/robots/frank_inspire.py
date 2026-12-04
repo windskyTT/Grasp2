@@ -121,8 +121,10 @@ FRANKA_INSPIRE_CFG = ArticulationCfg(
 
 FRANKA_INSPIRE_HIGH_PD_CFG = FRANKA_INSPIRE_CFG.copy()
 FRANKA_INSPIRE_HIGH_PD_CFG.spawn.rigid_props.disable_gravity = True
-FRANKA_INSPIRE_HIGH_PD_CFG.actuators["panda_shoulder"].stiffness = 400.0
-FRANKA_INSPIRE_HIGH_PD_CFG.actuators["panda_shoulder"].damping = 80.0
-FRANKA_INSPIRE_HIGH_PD_CFG.actuators["panda_forearm"].stiffness = 400.0
-FRANKA_INSPIRE_HIGH_PD_CFG.actuators["panda_forearm"].damping = 80.0
+FRANKA_INSPIRE_HIGH_PD_CFG.actuators["panda_shoulder"].stiffness = 16000.0
+FRANKA_INSPIRE_HIGH_PD_CFG.actuators["panda_shoulder"].damping = 600.0
+FRANKA_INSPIRE_HIGH_PD_CFG.actuators["panda_forearm"].stiffness = 16000.0
+FRANKA_INSPIRE_HIGH_PD_CFG.actuators["panda_forearm"].damping = 600.0
+FRANKA_INSPIRE_HIGH_PD_CFG.actuators["inspire_hand"].stiffness =600.0
+FRANKA_INSPIRE_HIGH_PD_CFG.actuators["inspire_hand"].damping = 20.0
 """Franka Panda + Inspire 右手，机械臂使用更高 PD 增益（与 FRANKA_PANDA_HIGH_PD_CFG 对应）。"""

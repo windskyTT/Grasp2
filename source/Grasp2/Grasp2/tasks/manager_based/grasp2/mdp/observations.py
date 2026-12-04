@@ -18,26 +18,270 @@ from typing import TYPE_CHECKING
 
 import torch #PyTorch 是一个用于张量运算、自动微分和深度学习的 Python 框架
 
-from isaaclab.assets import RigidObject
+import isaaclab.sim as sim_utils
+from isaaclab.assets import Articulation, RigidObject
 from isaaclab.managers import SceneEntityCfg #Scene Entity Configuration（场景实体配置） 用于定位场景中的某个资产，以及需要时选择该资产中的特定关节、刚体等实体
-from isaaclab.utils.math import subtract_frame_transforms #坐标变换函数
+from isaaclab.sensors import ContactSensor
+from isaaclab.utils.math import quat_apply, quat_apply_inverse, subtract_frame_transforms #坐标变换函数
 
 if TYPE_CHECKING: #	判断当前代码是否处于静态类型检查语境
     from isaaclab.envs import ManagerBasedRLEnv
 
 
-def object_position_in_robot_root_frame( #定义一个计算物体相对于机器人根坐标系位置的函数，只返回位置不返回姿态
-    env: ManagerBasedRLEnv, #不直接导入，只需要用于类型提示（Type Hint）
+# friction_forces_w 的符号：与 force_matrix_w 相同，是作用在传感器刚体（物体）上的力，因此直接相加（+1）。
+# 已用实验验证：手指握住物体静止时，手指与手掌的“法向 + 摩擦”竖直合力等于物体重量（2.23 N 对 2.23 N），
+# 而“法向 - 摩擦”相差约 4 N。Isaac Lab 自带测试只检查了摩擦力方向的绝对值，没有确定符号。
+FRICTION_SIGN = 1.0
+
+
+def finger_link_contact_forces(
+    env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg = SceneEntityCfg("finger_object_contact")
+) -> torch.Tensor:
+    """各手指连杆对物体的总接触力 = 法向力 + 摩擦力（世界坐标系，作用在物体上）: (num_envs, 手指连杆数, 3)。
+
+    传感器未开启 track_friction_forces 时只有法向力。
+    """
+    sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    force = sensor.data.force_matrix_w[:, 0]
+    if sensor.data.friction_forces_w is not None:
+        force = force + FRICTION_SIGN * sensor.data.friction_forces_w[:, 0]
+    return force
+
+
+def finger_contact_state( #手部接触状态：五根手指各自是否接触物体
+    env: ManagerBasedRLEnv,
+    threshold: float = 1.0,
+    sensor_cfg: SceneEntityCfg = SceneEntityCfg("finger_object_contact"),
+) -> torch.Tensor:
+    """五根手指是否接触物体，顺序为 拇指、食指、中指、无名指、小指: (num_envs, 5) float，接触为 1，否则为 0。
+
+    接触传感器装在物体上（单个刚体），filter_prim_paths_expr 逐个列出手指连杆（每条只匹配一个连杆）。
+    Isaac Lab 的过滤接触只支持“一个传感器刚体 对 多个过滤刚体”，所以传感器必须放在物体上，
+    而不是放在多个手指连杆上（那样 force_matrix_w 恒为 0）。
+    force_matrix_w: (num_envs, 1, num_filters, 3)，第 k 列对应 filter_prim_paths_expr[k] 的连杆。
+    某根手指上任意一个连杆的接触力 > threshold (N) 即认为该手指接触了物体。手掌不在检测范围内。
+    """
+    sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    touch = finger_link_contact_forces(env, sensor_cfg).norm(dim=-1) > threshold  # (num_envs, num_filters)，法向 + 摩擦
+    names = [expr.rsplit("/", 1)[-1] for expr in sensor.cfg.filter_prim_paths_expr]
+    return torch.stack(
+        [
+            touch[:, [i for i, n in enumerate(names) if n.startswith(f"rh_{finger}_")]].any(dim=-1)
+            for finger in ("thumb", "index", "middle", "ring", "little")
+        ],
+        dim=-1,
+    ).float()
+
+
+def object_half_size(env: ManagerBasedRLEnv, object_cfg: SceneEntityCfg = SceneEntityCfg("object")) -> torch.Tensor:
+    """各环境中物体包围盒的半边长 (m)，物体自身坐标系: (num_envs, 3)。要求物体原点在包围盒中心。
+
+    各环境的物体可以不同（MultiUsdFileCfg）。首次调用时从 USD 读取并缓存。
+    """
+    if not hasattr(env, "_object_half_size"):
+        from pxr import Usd, UsdGeom
+
+        cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
+        prims = sim_utils.find_matching_prims(env.scene[object_cfg.name].cfg.prim_path)
+        order = {str(p.GetPath()): cache.ComputeUntransformedBound(p).ComputeAlignedRange().GetSize() for p in prims}
+        # 按物理视图中的环境顺序排列
+        paths = env.scene[object_cfg.name].root_physx_view.prim_paths
+        env._object_half_size = torch.tensor([list(order[p]) for p in paths], device=env.device, dtype=torch.float) / 2
+    return env._object_half_size
+
+
+def object_lift_height(env: ManagerBasedRLEnv, object_cfg: SceneEntityCfg = SceneEntityCfg("object")) -> torch.Tensor:
+    """物体中心相对初始（放在桌面上）中心的升高量 (m): (num_envs,)。与 DemoGrasp、RobustDexGrasp 的举起判定相同。"""
+    object: RigidObject = env.scene[object_cfg.name]
+    return object.data.root_pos_w[:, 2] - env.scene.env_origins[:, 2] - object.data.default_root_state[:, 2]
+
+
+def _sample_surface_points(root, num_points: int) -> torch.Tensor:
+    """在 root 下所有网格的表面上取 num_points 个点，root 坐标系: (num_points, 3)。"""
+    import numpy as np
+    import trimesh
+    from pxr import Usd, UsdGeom
+
+    cache = UsdGeom.XformCache()
+    to_root = cache.GetLocalToWorldTransform(root).GetInverse()
+    meshes = []
+    for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies()):
+        if not prim.IsA(UsdGeom.Mesh):
+            continue
+        mesh = UsdGeom.Mesh(prim)
+        tf = np.array(cache.GetLocalToWorldTransform(prim) * to_root)  # 行向量约定
+        verts = np.array(mesh.GetPointsAttr().Get(), dtype=float) @ tf[:3, :3] + tf[3, :3]
+        idx, faces, k = np.array(mesh.GetFaceVertexIndicesAttr().Get()), [], 0
+        for c in mesh.GetFaceVertexCountsAttr().Get():
+            faces += [(idx[k], idx[k + j], idx[k + j + 1]) for j in range(1, c - 1)]
+            k += c
+        meshes.append(trimesh.Trimesh(verts, np.array(faces), process=False))
+    dense, _ = trimesh.sample.sample_surface(trimesh.util.concatenate(meshes), 20000, seed=0)
+    dense = np.asarray(dense)
+    # 固定方向取点：单位球面上均匀分布的 num_points 个方向（斐波那契球），按包围盒归一化后取最接近该方向的表面点。
+    # 不同物体的第 k 个点对应同一方位，形状相近的物体得到相近的观测。
+    k = np.arange(num_points) + 0.5
+    z, phi = 1 - 2 * k / num_points, np.pi * (1 + 5**0.5) * k
+    dirs = np.stack([np.sqrt(1 - z**2) * np.cos(phi), np.sqrt(1 - z**2) * np.sin(phi), z], axis=1)
+    center, half = (dense.max(0) + dense.min(0)) / 2, (dense.max(0) - dense.min(0)) / 2
+    unit = (dense - center) / half
+    unit = unit / np.linalg.norm(unit, axis=1, keepdims=True)
+    return torch.tensor(dense[(dirs @ unit.T).argmax(axis=1)], dtype=torch.float)
+
+
+def object_surface_points(
+    env: ManagerBasedRLEnv, num_points: int, object_cfg: SceneEntityCfg = SceneEntityCfg("object")
+) -> torch.Tensor:
+    """各环境物体的表面采样点，物体自身坐标系 (m): (num_envs, num_points, 3)。
+
+    每种点数首次调用时采样并缓存（点云观测 64 个、指尖距离 256 个），同种物体只采一次。
+    """
+    if not hasattr(env, "_object_surface_points"):
+        env._object_surface_points = {}
+    if num_points not in env._object_surface_points:
+        prims = {str(p.GetPath()): p for p in sim_utils.find_matching_prims(env.scene[object_cfg.name].cfg.prim_path)}
+        clouds, out = {}, []
+        for path in env.scene[object_cfg.name].root_physx_view.prim_paths:
+            prim = prims[path]
+            # 引用的 USD 文件相同即为同种物体
+            key = tuple(spec.layer.identifier for spec in prim.GetPrimStack())
+            if key not in clouds:
+                clouds[key] = _sample_surface_points(prim, num_points)
+            out.append(clouds[key])
+        env._object_surface_points[num_points] = torch.stack(out).to(env.device)
+    return env._object_surface_points[num_points]
+
+
+
+
+def finger_contact_forces(
+    env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg = SceneEntityCfg("finger_object_contact")
+) -> torch.Tensor:
+    """五根手指对物体的总接触力（法向 + 摩擦，各连杆合力，世界坐标系），顺序为 拇指、食指、中指、无名指、小指: (num_envs, 5, 3)。"""
+    sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    force = finger_link_contact_forces(env, sensor_cfg)  # (num_envs, num_filters, 3)
+    names = [expr.rsplit("/", 1)[-1] for expr in sensor.cfg.filter_prim_paths_expr]
+    return torch.stack(
+        [
+            force[:, [i for i, n in enumerate(names) if n.startswith(f"rh_{finger}_")]].sum(dim=1)
+            for finger in ("thumb", "index", "middle", "ring", "little")
+        ],
+        dim=1,
+    )
+
+
+
+
+
+
+
+
+def fingertip_object_surface_distance(  # 各指尖到物体表面的距离
+    env: ManagerBasedRLEnv,
+    num_points: int = 256,
+    robot_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=["rh_thumb_tip", "rh_index_tip", "rh_middle_tip", "rh_ring_tip", "rh_little_tip"]),
+    object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
+) -> torch.Tensor:
+    """各指尖到物体表面的最近距离 (m): (num_envs, 指尖数)。
+
+    用物体表面 num_points 个采样点近似：取指尖到这些点的最小距离（10 cm 左右的物体点间距约 1~2 cm，接触时也不为 0）。
+    """
+    robot: Articulation = env.scene[robot_cfg.name]
+    object: RigidObject = env.scene[object_cfg.name]
+    points = object_surface_points(env, num_points, object_cfg)  # (num_envs, P, 3) 物体坐标系
+    points_w = quat_apply(object.data.root_quat_w[:, None].expand(-1, num_points, -1), points) + object.data.root_pos_w[:, None]
+    tips_w = robot.data.body_pos_w[:, robot_cfg.body_ids]  # (num_envs, T, 3)
+    return torch.cdist(tips_w, points_w).amin(dim=-1)
+
+
+def joint_target_error(  # 关节目标角与当前角之差（仿照 RobustDexGrasp 教师观测 target - q）
+    env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+) -> torch.Tensor:
+    """PD 目标角 - 当前关节角 (rad): (num_envs, 关节数)。
+
+    累加式关节位置动作的目标角是内部状态，策略需要观测它；手指被物体挡住时该值不为 0，也反映握力大小。
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    return asset.data.joint_pos_target[:, asset_cfg.joint_ids] - asset.data.joint_pos[:, asset_cfg.joint_ids]
+
+
+##
+# 仿照 RobustDexGrasp 教师的观测（actor、critic 输入相同，特权信息对称）
+##
+
+
+def link_height_above_table(  # 连杆离桌面高度（教师的 joint_height_w、arm_height_w）
+    env: ManagerBasedRLEnv, robot_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+) -> torch.Tensor:
+    """所选连杆原点离桌面的高度 (m): (num_envs, 连杆数)。桌面在环境原点高度（与 hand_table_proximity 相同）。"""
+    robot: Articulation = env.scene[robot_cfg.name]
+    return robot.data.body_pos_w[:, robot_cfg.body_ids, 2] - env.scene.env_origins[:, 2:3]
+
+
+def link_object_surface_vector(  # 连杆到物体表面最近点的向量（教师的 af_vec）
+    env: ManagerBasedRLEnv,
+    num_points: int = 256,
+    robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    palm_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names="rh_hand_base"),
+    object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
+) -> torch.Tensor:
+    """各连杆原点指向物体表面最近采样点的向量，手掌坐标系 (m)，展平: (num_envs, 连杆数 * 3)。
+
+    教师用物体完整点云求最近点（特权信息）；这里用 num_points 个表面采样点近似。palm_cfg 需给出唯一的 body_names。
+    """
+    robot: Articulation = env.scene[robot_cfg.name]
+    object: RigidObject = env.scene[object_cfg.name]
+    points = object_surface_points(env, num_points, object_cfg)  # (num_envs, P, 3) 物体坐标系
+    points_w = quat_apply(object.data.root_quat_w[:, None].expand(-1, num_points, -1), points) + object.data.root_pos_w[:, None]
+    links_w = robot.data.body_pos_w[:, robot_cfg.body_ids]  # (num_envs, L, 3)
+    idx = torch.cdist(links_w, points_w).argmin(dim=-1)  # (num_envs, L)
+    nearest = torch.gather(points_w, 1, idx[..., None].expand(-1, -1, 3))
+    quat = robot.data.body_quat_w[:, palm_cfg.body_ids[0]]
+    vec = quat_apply_inverse(quat[:, None].expand(-1, links_w.shape[1], -1), nearest - links_w)
+    return vec.flatten(1)
+
+
+def finger_contact_force_norm(  # 五指接触力大小（教师的 impulses_r_af）
+    env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg = SceneEntityCfg("finger_object_contact")
+) -> torch.Tensor:
+    """五根手指对物体的总接触力大小（法向 + 摩擦）(N)，顺序为 拇指、食指、中指、无名指、小指: (num_envs, 5)。"""
+    return finger_contact_forces(env, sensor_cfg).norm(dim=-1)
+
+
+def grasp_center_position(  # 抓握中心位置（教师的 hand_center_w）
+    env: ManagerBasedRLEnv, ee_frame_cfg: SceneEntityCfg = SceneEntityCfg("ee_frame")
+) -> torch.Tensor:
+    """抓握中心相对环境原点的位置 (m): (num_envs, 3)。"""
+    ee_frame = env.scene[ee_frame_cfg.name]
+    return ee_frame.data.target_pos_w[:, 0] - env.scene.env_origins
+
+
+def hand_orientation_6d(  # 手掌朝向（替代教师的两组手腕欧拉角）
+    env: ManagerBasedRLEnv, robot_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names="rh_hand_base")
+) -> torch.Tensor:
+    """手掌在机器人根坐标系中的旋转矩阵前两列 (num_envs, 6)。欧拉角在 ±π 处跳变，6D 表示连续。robot_cfg 需给出唯一的 body_names。"""
+    robot: Articulation = env.scene[robot_cfg.name]
+    _, quat = subtract_frame_transforms(
+        robot.data.root_pos_w, robot.data.root_quat_w,
+        robot.data.body_pos_w[:, robot_cfg.body_ids[0]], robot.data.body_quat_w[:, robot_cfg.body_ids[0]],
+    )
+    ex = torch.zeros_like(quat[:, :3]); ex[:, 0] = 1.0
+    ey = torch.zeros_like(quat[:, :3]); ey[:, 1] = 1.0
+    return torch.cat([quat_apply(quat, ex), quat_apply(quat, ey)], dim=-1)
+
+
+def object_goal_relative_position(  # 目标位置相对物体的位置差
+    env: ManagerBasedRLEnv,
+    command_name: str,
     robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
 ) -> torch.Tensor:
-    """The position of the object in the robot's root frame."""
-    robot: RigidObject = env.scene[robot_cfg.name]
-    """robot当前函数中的局部变量；: RigidObject静态类型注解；env强化学习环境对象；.scene环境中的场景管理对象
-    robot_cfg机器人实体配置；.name	被选择的场景资产名称；[...]	使用名称访问场景中的资产"""
+    """目标位置 - 物体中心位置，机器人根坐标系 (m): (num_envs, 3)。
+
+    直接给出“还差多少、往哪个方向”。2026-12-02_10-04-44 只给目标绝对位置时，x（0.6~0.8）、z（0.25~0.5）均值大、变化小，
+    网络第一层对 x/z 输入的权重一直停在初始值附近，策略只跟随目标 y。
+    """
+    robot: Articulation = env.scene[robot_cfg.name]
     object: RigidObject = env.scene[object_cfg.name]
-    object_pos_w = object.data.root_pos_w[:, :3] 
-    """.root_pos_w方块根节点在世界坐标系下的位置;[:, :3]取所有环境、每个环境的前三个位置分量"""
-    object_pos_b, _ = subtract_frame_transforms(robot.data.root_pos_w, robot.data.root_quat_w, object_pos_w)
-    #作用：根据机器人的世界位置、世界姿态，以及方块的世界位置，计算方块在机器人根坐标系中的位置
-    return object_pos_b
+    object_pos_b, _ = subtract_frame_transforms(robot.data.root_pos_w, robot.data.root_quat_w, object.data.root_pos_w)
+    return env.command_manager.get_command(command_name)[:, :3] - object_pos_b

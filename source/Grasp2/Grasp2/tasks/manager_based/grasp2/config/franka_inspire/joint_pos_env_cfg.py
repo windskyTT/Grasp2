@@ -5,16 +5,18 @@
 # Franka + Inspire RH56DFX 灵巧手 的 Grasp2 抓取环境配置（关节位置控制）
 # 在通用 LiftEnvCfg 的基础上：
 #   - 机器人换成 FRANKA_INSPIRE_HIGH_PD_CFG，USD 换成 DemoGrasp 式安装（L 形转接件）
-#   - 机械臂 7 个关节 + 灵巧手 6 个主动关节，全部使用关节位置控制
+#   - 机械臂 7 个关节 + 灵巧手 6 个主动关节，全部使用累加式关节位置控制
 #   - 末端坐标系 ee_frame 放在手掌正下方（抓握中心）
 
+from pathlib import Path
+
 from isaaclab.assets import RigidObjectCfg
+from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.sensors import ContactSensorCfg, FrameTransformerCfg
 from isaaclab.sensors.frame_transformer.frame_transformer_cfg import OffsetCfg
 from isaaclab.sim.schemas.schemas_cfg import RigidBodyPropertiesCfg
-from isaaclab.sim.spawners.from_files.from_files_cfg import UsdFileCfg
+from isaaclab.sim.spawners.wrappers import MultiUsdFileCfg
 from isaaclab.utils import configclass
-from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 
 from ... import mdp
 from ...lift_env_cfg import LiftEnvCfg
@@ -33,14 +35,23 @@ from Grasp2.robots.frank_inspire import (  # isort: skip
 # 由 assets/robots/build_franka_inspire_urdf.py --mount demograsp 生成。
 FRANKA_INSPIRE_DG_USD_PATH = FRANKA_INSPIRE_USD_PATH.replace("franka_inspire/franka_inspire.usd", "franka_inspire_dg/franka_inspire_dg.usd")
 
-# 机械臂初始关节角：DemoGrasp 示范 t=0 的手腕位姿
+# 抓取物体：assets/objects/hope 下的 12 个物体（assets 目录位于 USD 路径的上三级）
+HOPE_DIR = str(Path(FRANKA_INSPIRE_USD_PATH).parents[2] / "objects/hope")
+HOPE_OBJECTS = [
+    "bbq_sauce_bottle", "ketchup_bottle", "macaroni_and_cheese", "canned_peaches", "canned_mushrooms", "mustard_bottle",
+    "cream_cheese", "mayonnaise_bottle", "butter", "ranch_dressing", "raisin_box", "canned_tuna",
+]
+
+# 机械臂初始关节角（按 docs/L形_insprie.png）：肩后仰、肘在底座后上方、前臂向前伸展；
+# j3=j5=0 且 j6=j2-j4，panda_link8 的 z 轴竖直向下——手掌朝下、手指水平朝前，抓握中心约在 (0.55, 0, 0.43) m。
+# 肘关节 j4 离下限 0.77 rad（原位姿压在下限附近）。
 ARM_INIT_JOINT_POS = {
-    "panda_joint1": -0.066,
-    "panda_joint2": -0.166,
-    "panda_joint3": -0.061,
-    "panda_joint4": -2.408,
-    "panda_joint5": -0.017,
-    "panda_joint6": 1.734,
+    "panda_joint1": 0.0,
+    "panda_joint2": -0.55,
+    "panda_joint3": 0.0,
+    "panda_joint4": -2.30,
+    "panda_joint5": 0.0,
+    "panda_joint6": 1.75,
     "panda_joint7": -0.087,
 }
 # 灵巧手初始状态：参考抓取的预抓取手型——拇指侧摆 0.596 rad 转到四指对面并伸直，四指完全张开（关节下限 0）。
@@ -62,6 +73,10 @@ INSPIRE_FINGER_COLLISION_LINKS = [
     for part in ("1", "rubber_1", "2", "rubber_2", "pad", "tip")
 ]
 
+# 执行器刚度 (N·m/rad) 与阻尼 (N·m·s/rad)：恢复成 2026-11-23_11-06-47 的值（当时 frank_inspire.py 中的高 PD 增益）
+ARM_STIFFNESS, ARM_DAMPING = 400.0, 80.0
+HAND_STIFFNESS, HAND_DAMPING = 20.0, 1.0
+
 # 抓握中心在 rh_hand_base 坐标系下的位置：手掌中心正下方 2.7 cm（rh_hand_base 的 -X 方向为手掌法向，手指沿 +Y）
 GRASP_CENTER_OFFSET = (-0.054, 0.07, 0.014)
 
@@ -72,7 +87,7 @@ class FrankaInspireCubeLiftEnvCfg(LiftEnvCfg):
         # post init of parent
         super().__post_init__()
 
-        # 机器人：Franka + Inspire 右手，覆盖初始关节角（use_default_offset 会以此为动作零点）
+        # 机器人：Franka + Inspire 右手，覆盖初始关节角（每回合动作的目标角从这里开始累加）
         # 打开接触力上报（在 spawn 的副本上设置，不改 frank_inspire.py），供 arm_contact 传感器使用
         self.scene.robot = FRANKA_INSPIRE_HIGH_PD_CFG.replace(
             prim_path="{ENV_REGEX_NS}/Robot",
@@ -82,6 +97,15 @@ class FrankaInspireCubeLiftEnvCfg(LiftEnvCfg):
             ),
         )
         self.scene.robot.init_state.joint_pos = {**ARM_INIT_JOINT_POS, **HAND_INIT_JOINT_POS}
+        # 目标位姿命令的参考刚体（只用于调试显示当前手掌位姿；目标位置在机器人根坐标系中采样）
+        self.commands.object_pose.body_name = "rh_hand_base"
+        # 执行器刚度 / 阻尼：只在本任务的副本上覆盖，不影响 frank_inspire.py；力矩上限不变
+        act = self.scene.robot.actuators
+        self.scene.robot.actuators = {
+            "panda_shoulder": act["panda_shoulder"].replace(stiffness=ARM_STIFFNESS, damping=ARM_DAMPING),
+            "panda_forearm": act["panda_forearm"].replace(stiffness=ARM_STIFFNESS, damping=ARM_DAMPING),
+            "inspire_hand": act["inspire_hand"].replace(stiffness=HAND_STIFFNESS, damping=HAND_DAMPING),
+        }
 
         # 机械臂连杆接触传感器：只覆盖 panda_link*（不含灵巧手），用于惩罚手以外的部位碰桌子/方块。
         # 不使用 filter_prim_paths_expr：Isaac Lab 的过滤接触只支持“一个传感器刚体 对 多个过滤刚体”，
@@ -91,32 +115,36 @@ class FrankaInspireCubeLiftEnvCfg(LiftEnvCfg):
             history_length=3,
         )
 
-        # 机械臂：关节位置控制
-        # 目标角 = 默认角 + scale * action
-        self.actions.arm_action = mdp.JointPositionActionCfg(
+        # 累加式关节位置控制（仿照 RobustDexGrasp 教师策略，见 mdp/actions.py）：
+        # 目标角 = clamp(上一步目标角 + clip(scale * action, ±scale), 关节软限位)，每回合重置为初始关节角。
+        # 机械臂 7 个关节：每个控制步最多 0.02 rad（50 Hz 下约 1 rad/s）
+        # 关节 1~4 的目标角限制在初始角附近（仿照教师：机械臂只在初始位姿附近修正），防止肩、肘前倾“倒下”。
+        # 关节 2、4 负责把手降到桌面（策略抓取时平均 +0.5 / -0.4 rad），放宽到 ±0.8；关节 1、3 ±0.6
+        # （y ±0.25 的物体只需关节 1 转约 0.3 rad）；手腕关节 5~7 只受软限位约束（对准物体朝向）。
+        self.actions.arm_action = mdp.AccumulatedJointPositionActionCfg(
             asset_name="robot",
             joint_names=["panda_joint.*"],
-            scale={"panda_joint[1357]": 0.1, "panda_joint[246]": 0.3},
-            use_default_offset=True,
+            scale=0.02,
+            clip={".*": (-0.02, 0.02)},
+            max_deviation={"panda_joint[13]": 0.6, "panda_joint[24]": 0.8},
         )
-        # 灵巧手：6 个主动关节的关节位置控制（mimic 关节由 PhysX 自动跟随，不在动作空间内）
-        self.actions.gripper_action = mdp.JointPositionActionCfg(
+        # 灵巧手 6 个主动关节：每个控制步最多 0.05 rad（约 2.5 rad/s；mimic 关节由 PhysX 自动跟随）。
+        # 手指被物体挡住后目标角仍可继续往里收，握力随之增大
+        self.actions.gripper_action = mdp.AccumulatedJointPositionActionCfg(
             asset_name="robot",
             joint_names=INSPIRE_ACTIVE_JOINTS,
-            scale=0.5,
-            use_default_offset=True,
+            scale=0.05,
+            clip={".*": (-0.05, 0.05)},
         )
 
-        # 目标位姿命令关联到手掌基座
-        self.commands.object_pose.body_name = "rh_hand_base"
-
-        # 物体：与 Lift 相同的 DexCube，0.8 倍（边长 4.8 cm，约 0.11 kg）。初始高度 = 半个边长 0.024 m。
+        # 物体：HOPE 的 12 个物体（RoboLab USD），按环境序号轮流分配，每个环境固定一个。
+        # 高度由 startup 事件 set_object_rest_height 按各物体半高设置；质量和摩擦用 USD 自带的值。
         self.scene.object = RigidObjectCfg(
             prim_path="{ENV_REGEX_NS}/Object",
-            init_state=RigidObjectCfg.InitialStateCfg(pos=[0.5, 0, 0.024], rot=[1, 0, 0, 0]),
-            spawn=UsdFileCfg(
-                usd_path=f"{ISAAC_NUCLEUS_DIR}/Props/Blocks/DexCube/dex_cube_instanceable.usd",
-                scale=(0.8, 0.8, 0.8),
+            init_state=RigidObjectCfg.InitialStateCfg(pos=[0.5, 0, 0.1], rot=[1, 0, 0, 0]),
+            spawn=MultiUsdFileCfg(
+                usd_path=[f"{HOPE_DIR}/{name}.usd" for name in HOPE_OBJECTS],
+                random_choice=False,
                 activate_contact_sensors=True,  # 供 finger_object_contact 传感器使用
                 rigid_props=RigidBodyPropertiesCfg(
                     solver_position_iteration_count=16,
@@ -128,14 +156,25 @@ class FrankaInspireCubeLiftEnvCfg(LiftEnvCfg):
                 ),
             ),
         )
+        self.scene.replicate_physics = False  # 各环境物体不同，不能复制物理场景
+        # RoboLab 的碰撞最多分解为 256 个凸块，GPU 接触缓冲区会溢出且很慢；HOPE 物体接近凸形，启动前改为单个凸包（不改 USD 文件）
+        self.events.set_object_collision = EventTerm(
+            func=mdp.set_object_collision_approximation, mode="prestartup", params={"approximation": "convexHull"}
+        )
+        self.events.set_object_rest_height = EventTerm(func=mdp.set_object_rest_height, mode="startup")
 
-        # 手指-物体接触传感器：传感器装在方块上（单个刚体），逐个过滤 33 个手指连杆。
-        # force_matrix_w[:, 0, k] = 方块与 INSPIRE_FINGER_COLLISION_LINKS[k] 之间的接触力。
-        # 供 good_finger_contact、object_goal_tracking（接触门控）使用。
+        # 手指-物体接触传感器：传感器装在物体上（单个刚体），逐个过滤 33 个手指连杆。
+        # force_matrix_w[:, 0, k] = 物体与 INSPIRE_FINGER_COLLISION_LINKS[k] 之间的法向接触力；
+        # friction_forces_w[:, 0, k] = 两者之间的摩擦力。两者相加为总接触力（见 mdp/observations.py 的 finger_link_contact_forces），
+        # 对应 RobustDexGrasp 的接触冲量（RaiSim 的冲量包含法向和摩擦，除以时间步即为力）。
+        # 供接触判定、接触/抓握奖励和观测 finger_contact、finger_contact_force 使用。
         self.scene.finger_object_contact = ContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Object",
             filter_prim_paths_expr=[f"{{ENV_REGEX_NS}}/Robot/{link}" for link in INSPIRE_FINGER_COLLISION_LINKS],
             history_length=3,
+            track_friction_forces=True,
+            # 每个环境最多记录的接触点数（传感器只有物体 1 个刚体，默认 4 个点不够五指抓握，超出的点会丢失）
+            max_contact_data_count_per_prim=64,
         )
 
         # 末端坐标系传感器：手掌正下方的抓握中心
@@ -166,6 +205,5 @@ class FrankaInspireCubeLiftEnvCfg_PLAY(FrankaInspireCubeLiftEnvCfg):
         self.scene.env_spacing = 2.5
         # disable randomization for play
         self.observations.policy.enable_corruption = False
-        # play 时不显示坐标系：关闭目标位姿命令的可视化（目标坐标系 + 手掌基座坐标系）和末端坐标系
-        self.commands.object_pose.debug_vis = False
+        # play 时不显示末端坐标系
         self.scene.ee_frame.debug_vis = False

@@ -14,9 +14,6 @@
 **/*.usdc
 **/*.usdz
 
-# 模型资产：忽略整个 assets 文件夹
-/assets/
-
 # Python
 .DS_Store
 **/*.egg-info/
