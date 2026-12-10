@@ -77,7 +77,7 @@ class CommandsCfg: # 目标命令配置
 
     # 物体目标位置（机器人根坐标系），每回合采样一次；姿态不随机。
     # 范围在物体重置区域（x 0.4~0.6、y ±0.25）正上方；按 HOPE 物体（中心高 0.074 m）定，即抬高约 18~33 cm
-    # （YCB + UniDex 物体中心离桌面 0.8~12.5 cm，抬高量随物体变化）：
+    # （YCB + UniDex 物体中心离桌面 0.8~12.5 cm，HOT3D 0.9~15.1 cm，抬高量随物体变化）：
     # 原范围 x 0.6~0.8、z 0.25~0.5 离初始抓握中心 (0.545, 0.016, 0.425) 最多前移 25 cm、下降 17 cm，
     # IK 到达需关节 2 / 4 平均转 0.65 / 0.58 rad（最大 1.1 / 1.5 rad），机械臂前倾“倒下”；新范围内各关节 ≤ 约 0.6 rad。
     object_pose = mdp.UniformPoseCommandCfg(
@@ -107,6 +107,23 @@ HAND_OBS_LINKS = ["rh_hand_base", "rh_thumb_2", "rh_thumb_3", "rh_thumb_4", "rh_
     f"rh_{finger}_{part}" for finger in ("index", "middle", "ring", "little") for part in ("1", "2", "tip")
 ]
 ARM_OBS_LINKS = ["panda_link3", "panda_link4", "panda_link5", "panda_link6", "panda_link7", "dg_L_flange"]
+# HAND_OBS_LINKS 各连杆的权重（教师 train.py 的 finger_weights，用于 hand_surface_reaching）：
+# 手掌 1、指尖 ×4、拇指指尖再 ×2、其余 1；除以含手掌的总和（37）后乘非手掌连杆数（17），手掌置 0
+HAND_LINK_WEIGHTS = [0.0] + [w * 17 / 37 for w in (1, 1, 1, 1, 8) + (1, 1, 4) * 4]
+# 手指指节（教师的接触连杆）：一个刚体及其固定的橡胶垫、指腹、指尖；拇指旋转关节 rh_thumb_1 与手掌不计（教师不计手掌与拇指第一节）
+FINGER_LINK_GROUPS = [
+    ["rh_thumb_2", "rh_thumb_rubber_1"],
+    ["rh_thumb_3", "rh_thumb_rubber_2"],
+    ["rh_thumb_4", "rh_thumb_rubber_3", "rh_thumb_pad", "rh_thumb_tip"],
+] + [
+    g
+    for f in ("index", "middle", "ring", "little")
+    for g in ([f"rh_{f}_1", f"rh_{f}_rubber_1"], [f"rh_{f}_2", f"rh_{f}_rubber_2", f"rh_{f}_pad", f"rh_{f}_tip"])
+]
+# 各指节权重：拇指 2、2、3，四指近节 1、远节 3（Inspire 四指只有 2 节）。教师 finger_weights_contact 的拇指远节为 12，
+# 占总和的 12/32，策略只用拇指尖戳物体就能得大部分分数，改为与四指远节相同的 3（3/23）
+FINGER_LINK_WEIGHTS = [2.0, 2.0, 3.0] + [1.0, 3.0] * 4
+
 
 
 @configclass
@@ -121,7 +138,8 @@ class ObservationsCfg:
         """
 
         # 观测裁剪（先裁剪再缩放）：仿真偶发的尖峰会让观测达到上千，导致价值估计失真
-        joint_pos = ObsTerm(func=mdp.joint_pos_rel, clip=(-5.0, 5.0)) # 关节角（相对初始角，19 维；教师 gc_r）
+        # 关节角（相对固定初始角，19 维；教师 gc_r）。预抓取重置会改 default_joint_pos，不能用 joint_pos_rel
+        joint_pos = ObsTerm(func=mdp.joint_pos_rel_nominal, clip=(-5.0, 5.0))
         # 关节目标角 - 当前角（13 个受控关节；教师 target - q）
         joint_target_error = ObsTerm(
             func=mdp.joint_target_error,
@@ -195,7 +213,7 @@ class EventCfg: #定义事件配置类
     reset_all = EventTerm(func=mdp.reset_scene_to_default, mode="reset") #创建名为 reset_all 的重置事件，调用 reset_scene_to_default
 
     reset_object_position = EventTerm( # 创建一个用于随机重置物体状态的事件
-        func=mdp.reset_root_state_uniform, # 均匀随机重置物体根状态的函数
+        func=mdp.reset_root_state_uniform, # 均匀随机重置物体根状态的函数（默认朝向为单位四元数，随机 yaw 即绕世界竖直轴转）
         mode="reset",
         params={
             # 位置在默认位置附近均匀随机；绕竖直轴的朝向 yaw 在 [-π, π] 内均匀随机（物体仍立在桌面上，高度不变）
@@ -212,26 +230,41 @@ class RewardsCfg:
 
     reaching_object = RewTerm(func=mdp.object_ee_distance, params={"std": 0.1}, weight=1.0) #接近物体奖励
 
-    # 物体抬升奖励（抓起并保持）：中心相对初始升高 0~10 cm 连续给 0~3 分，达到 10 cm 后给满分 1 分（乘以权重），再往上不加分。
-    # 两阶段训练：权重初始为 0（只学抓取），由课程 lifting_object 在第 8000~9000 轮线性升到 15（见 CurriculumCfg）。
+    # 物体抬升奖励（抓起并保持）：物体最低点相对初始升高 0~10 cm 连续给 0~0.4 分，中心升高达到 10 cm 后给满分 1 分（乘以权重），再往上不加分。
+    # 部分分用最低点：推翻、斜立物体时中心升高但最低点仍贴着桌面，不得分（见 mdp.object_lift）。
+    # 与抓取奖励同时从第 1 轮开始（2026-12-09_09-51-55 前为第 6000~7000 轮由课程从 0 线性升到 15）。
     # 成功标准仿照 RobustDexGrasp：升高超过 10 cm 并保持到回合结束
     lifting_object = RewTerm(
         func=mdp.object_lift,
-        params={"min_lift": 0.10, "partial_ratio": 1.0 / 5.0},
-        weight=0.0,
+        params={"min_lift": 0.10, "partial_ratio": 0.4},
+        weight=15.0,
     )
 
     # 目标位置跟踪：物体升高 >= 10 cm 时，按物体到目标的距离给 1 - tanh(d / std)；与 lifting_object 一样不加接触门控。
-    # 粗跟踪 std 0.3 m、精细跟踪 std 0.05 m；权重初始为 0，与抬起奖励一起由课程在第 8000~9000 轮升到 16、5
+    # 粗跟踪 std 0.3 m、精细跟踪 std 0.05 m；与抬起奖励一样从第 1 轮开始
     object_goal_tracking = RewTerm(
         func=mdp.object_goal_distance,
         params={"std": 0.3, "min_lift": 0.10, "command_name": "object_pose"},
-        weight=0.0,
+        weight=16.0,
     )
     object_goal_tracking_fine_grained = RewTerm(
         func=mdp.object_goal_distance,
         params={"std": 0.05, "min_lift": 0.10, "command_name": "object_pose"},
-        weight=0.0,
+        weight=5.0,
+    )
+
+    # 抬起后姿态保持：物体升高 >= 10 cm 时（与成功标准相同；2 cm 时推翻、斜立物体也能得分），机械臂 7 个关节离本回合预抓取关节角越近奖励越高，各关节 exp(-(Δq / std)²) 取平均（0~1）。
+    # std 关节 1~4 为 0.5 rad、手腕 5~7 为 0.8 rad。2026-12-07_09-50-30 抬起后手腕关节 5、7 平均转 2.47、2.10 rad、手心朝上；
+    # 关节 1~4 防止删除 max_deviation 后机械臂“倒下”。正奖励，未抬起时为 0，不会让抬起变得不划算；
+    # 权重 3（小于 lifting_object 的 15），与抬起奖励一样从第 1 轮开始
+    lifted_arm_posture = RewTerm(
+        func=mdp.lifted_arm_posture,
+        params={
+            "min_lift": 0.10,
+            "std": (0.5, 0.5, 0.5, 0.5, 0.8, 0.8, 0.8),
+            "asset_cfg": SceneEntityCfg("robot", joint_names=["panda_joint.*"]),
+        },
+        weight=3.0,
     )
 
     # action penalty 动作惩罚：动作变化率，截断到 [0, 1000]
@@ -244,7 +277,7 @@ class RewardsCfg:
     )
 
     # 机械臂姿态惩罚：7 个关节相对初始角的偏离（L1）。原来只惩罚关节 1、3、5、7，关节 2、4 不受约束，
-    # 2026-12-03_09-13-04 中关节 2 / 4 漂移到 +1.7 / +1.0 rad（肩、肘前倾“倒下”）。硬限幅见 joint_pos_env_cfg.py 的 max_deviation
+    # 2026-12-03_09-13-04 中关节 2 / 4 漂移到 +1.7 / +1.0 rad（肩、肘前倾“倒下”）。曾用 max_deviation 硬限幅关节 1~4，2026-12-07_09-50-30 后删除，改由本惩罚与抬起后的 lifted_arm_posture 奖励约束
     # 权重不能太大：-0.3 时策略学成机械臂不动，始终够不到物体
     arm_posture=RewTerm(
         func=mdp.joint_deviation_l1,
@@ -252,39 +285,26 @@ class RewardsCfg:
         params={"asset_cfg": SceneEntityCfg("robot", joint_names=["panda_joint.*"])},
     )
 
-    # ---------------- 灵巧手抓取奖励（Inspire RH56DFX） ----------------
-    # 手部接近物体表面（仿照 RobustDexGrasp，替代原来“指尖到物体中心距离”的 fingertip_reaching）：
-    # 5 个指尖和拇指指腹到物体表面最近点的距离，tanh 核后加权平均；拇指（指尖、指腹）权重 2，四指指尖各 1。
-    # 抓握中心距物体中心 < 8 cm 时才生效
+    # ---------------- 灵巧手抓取奖励（接近、接触与 RobustDexGrasp 教师相同：线性、不门控；对向夹持为逐指对向，不门控） ----------------
+    # 手部接近物体表面（教师 affordance_reward，0.5）：-Σ HAND_LINK_WEIGHTS × 手部 18 个连杆到物体表面最近点的距离 (m)，线性、不门控
     hand_surface_reaching = RewTerm(
         func=mdp.hand_object_surface_distance,
-        weight=2.0,
-        params={
-            "std": 0.03,
-            "weights": [2.0, 2.0, 1.0, 1.0, 1.0, 1.0],
-            "gate_distance": 0.08,
-            "robot_cfg": SceneEntityCfg(
-                "robot",
-                body_names=["rh_thumb_tip", "rh_thumb_pad", "rh_index_tip", "rh_middle_tip", "rh_ring_tip", "rh_little_tip"],
-                preserve_order=True,
-            ),
-        },
+        weight=-0.5,
+        params={"weights": HAND_LINK_WEIGHTS, "robot_cfg": SceneEntityCfg("robot", body_names=HAND_OBS_LINKS, preserve_order=True)},
     )
 
-    # 有效抓握接触（与 2026-11-23_11-06-47 相同）：拇指与至少一根其他手指同时接触物体（> 1 N）时为 1
+    # 手指各指节接触物体（教师 affordance_contact_reward，1.5）：Σ w_g × [指节 g 接触力 > 1 N] / Σ w，范围 [0, 1]。
+    # 2026-12-09_14-54-30 中权重 0.5 时扁物体只悬停不碰（接触几乎没有收益），改回 1.5；只用拇指戳物体由 FINGER_LINK_WEIGHTS 降低拇指远节权重解决
     good_finger_contact = RewTerm(
-        func=mdp.good_finger_contact,
-        weight=2.0,
-        params={"threshold": 1.0, "sensor_cfg": SceneEntityCfg("finger_object_contact")},
+        func=mdp.finger_link_contact_reward,
+        weight=1.5,
+        params={"link_groups": FINGER_LINK_GROUPS, "weights": FINGER_LINK_WEIGHTS, "threshold": 1.0},
     )
 
-    # 手指水平夹持力（仿照 RobustDexGrasp 的 affordance_impulse_reward）：各手指接触力的水平分量（拇指上限 20 N、四指 10 N），
-    # 拇指权重 1/2、四指各 1/8，乘以拇指与四指水平合力的对向系数，并要求拇指与另一根手指同时接触。从上往下按不计分
-    finger_horizontal_force = RewTerm(
-        func=mdp.finger_horizontal_force,
-        weight=2.0,
-        params={"finger_max_force": 10.0, "thumb_max_force": 20.0, "sensor_cfg": SceneEntityCfg("finger_object_contact")},
-    )
+    # 四指与拇指对向夹持（替换原 finger_horizontal_force：教师 affordance_impulse_reward 的逐指节水平力）：
+    # Σ w_i × 对向系数 × 有效力系数，i = 食指、中指、无名指、小指，权重 0.4、0.3、0.2、0.1（食指 > 中指 > 无名指 > 小指），范围 [0, 1]；
+    # 对向系数 max(0, -cos(拇指水平力, 手指水平力))，有效力系数 min(拇指, 手指) 的 clip((|F_xy| - 0.3 N) / 0.7 N, 0, 1)。见 mdp.finger_pair_opposition
+    finger_opposition = RewTerm(func=mdp.finger_pair_opposition, weight=3.0)
 
     # 按压惩罚：物体升高 < 2 cm 时，手指对物体的向下合力超过 1 N 的部分（10 N 封顶，每步 0~1）。
     # 2026-11-30_16-35-11 的策略从上方以 37~68 N 按住物体不抬起
@@ -356,22 +376,6 @@ class CurriculumCfg: #课程学习配置类 Curriculum Learning（课程学习�
     action_rate = CurrTerm( # 定义动作变化惩罚权重调整项
         func=mdp.linear_reward_weight,
         params={"term_name": "action_rate", "start_weight": -1e-4, "end_weight": -1e-2, "start_step": 48000, "end_step": 96000},
-    )
-
-    # 两阶段训练：前 8000 轮（192000 步）抬升奖励权重为 0，只学抓取；第 8000~9000 轮（192000~216000 步）线性升到 15。
-    # 注意：步数是本次运行的 common_step_counter，--resume 继续训练时从 0 重新计数
-    lifting_object = CurrTerm(
-        func=mdp.linear_reward_weight,
-        params={"term_name": "lifting_object", "start_weight": 0.0, "end_weight": 15.0, "start_step": 192000, "end_step": 216000},
-    )
-    # 目标跟踪与抬起奖励同步打开：第 8000~9000 轮分别线性升到 16、5
-    object_goal_tracking = CurrTerm(
-        func=mdp.linear_reward_weight,
-        params={"term_name": "object_goal_tracking", "start_weight": 0.0, "end_weight": 16.0, "start_step": 192000, "end_step": 216000},
-    )
-    object_goal_tracking_fine_grained = CurrTerm(
-        func=mdp.linear_reward_weight,
-        params={"term_name": "object_goal_tracking_fine_grained", "start_weight": 0.0, "end_weight": 5.0, "start_step": 192000, "end_step": 216000},
     )
 
     joint_vel = CurrTerm( # 定义关节速度惩罚权重调整项

@@ -37,7 +37,7 @@ Actor 负责生成动作，Critic 负责评价状态的价值。
 class LiftCubePPORunnerCfg(RslRlOnPolicyRunnerCfg):
     # 配置采样步数、迭代次数、保存间隔
     num_steps_per_env = 24 #每个环境在一次采样阶段收集的步数
-    max_iterations = 12000  # 前 8000 轮只学抓取，第 8000~9000 轮打开抬升奖励（见 lift_env_cfg.py 的 CurriculumCfg）
+    max_iterations = 12000  # 抓取与抬起奖励从第 1 轮同时开始（见 lift_env_cfg.py 的 RewardsCfg）
     save_interval = 50 #模型保存间隔
     experiment_name = "franka_inspire" #实验名称 用于组织训练日志和模型保存目录
     clip_actions = None # 不裁剪（与 2026-11-23_11-06-47 相同）：硬裁剪时熵奖励会把噪声标准差推到无穷大
@@ -45,7 +45,7 @@ class LiftCubePPORunnerCfg(RslRlOnPolicyRunnerCfg):
     # policy 决定机器人用什么模型作出决策，`algorithm` 决定怎样训练这个模型
     policy = MinStdActorCriticCfg( # 配置 Actor-Critic 神经网络 定义神经网络结构（Netwwork Architecture)
         init_noise_std=0.5, #初始动作分布标准差 0.5（动作单位：1 对应一个控制步的最大增量）
-        min_std=0.2, # 标准差下限：熵系数为 0 时保证始终有探索（仿照 RobustDexGrasp 教师）
+        min_std=0.2, # 标准差下限：保证始终有探索（仿照 RobustDexGrasp 教师）
         max_std=1.0, # 标准差上限：防止噪声发散
         # 不做观测经验归一化：2026-12-02_18-11-00 打开后，训练初期手不接触物体，接触观测标准差缩到 ~0.004，
         # 一接触归一化输入约为 70，接触学习推迟到约第 3000 轮，最终只学会贴着物体不握紧、完全抬不起来。
@@ -60,7 +60,7 @@ class LiftCubePPORunnerCfg(RslRlOnPolicyRunnerCfg):
         value_loss_coef=1.0, #价值损失权重 Value Loss Coefficient
         use_clipped_value_loss=True, # Clipped Value Function Loss 裁剪价值函数损失
         clip_param=0.2, #PPO Clipping Parameter PPO 裁剪参数
-        entropy_coef=0.0, #熵系数：0（仿照 RobustDexGrasp 教师），探索由 MinStdActorCritic 的标准差下限保证
+        entropy_coef=0.002, #熵系数：为 0 时（RobustDexGrasp 教师）噪声约第 1000 轮就降到下限 0.2；短训练 500 轮 0.002 时稳在约 0.5，0.005 时升到上限 1.0
         num_learning_epochs=5, #每次 PPO 迭代中的学习轮数
         num_mini_batches=4, #小批次数量
         learning_rate=1.0e-4,

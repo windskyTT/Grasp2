@@ -73,31 +73,56 @@ def finger_contact_state( #手部接触状态：五根手指各自是否接触�
     ).float()
 
 
-def object_half_size(env: ManagerBasedRLEnv, object_cfg: SceneEntityCfg = SceneEntityCfg("object")) -> torch.Tensor:
-    """各环境中物体包围盒的半边长 (m)，物体自身坐标系: (num_envs, 3)。要求物体原点在包围盒中心。
+def object_collision_bounds(env: ManagerBasedRLEnv, object_cfg: SceneEntityCfg = SceneEntityCfg("object")) -> torch.Tensor:
+    """各环境物体碰撞网格的包围盒，物体自身坐标系 (m): (num_envs, 2, 3)，[:, 0] 为最小角、[:, 1] 为最大角。
 
-    各环境的物体可以不同（MultiUsdFileCfg）。首次调用时从 USD 读取并缓存。
+    由碰撞网格顶点求得，不要求物体原点在包围盒中心（HOT3D、VOMP 的原点在底面）。首次调用时从 USD 读取并缓存。
     """
-    if not hasattr(env, "_object_half_size"):
-        from pxr import Usd, UsdGeom
+    if not hasattr(env, "_object_collision_bounds"):
+        import numpy as np
+        from pxr import Usd, UsdGeom, UsdPhysics
 
-        cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
-        prims = sim_utils.find_matching_prims(env.scene[object_cfg.name].cfg.prim_path)
-        order = {str(p.GetPath()): cache.ComputeUntransformedBound(p).ComputeAlignedRange().GetSize() for p in prims}
+        object: RigidObject = env.scene[object_cfg.name]
+        cache = UsdGeom.XformCache()
+        bounds = {}
+        for root in sim_utils.find_matching_prims(object.cfg.prim_path):
+            to_root = cache.GetLocalToWorldTransform(root).GetInverse()
+            verts = []
+            for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies()):
+                if not (prim.IsA(UsdGeom.Mesh) and prim.HasAPI(UsdPhysics.MeshCollisionAPI)):
+                    continue
+                tf = np.array(cache.GetLocalToWorldTransform(prim) * to_root)  # 行向量约定
+                verts.append(np.array(UsdGeom.Mesh(prim).GetPointsAttr().Get(), dtype=float) @ tf[:3, :3] + tf[3, :3])
+            verts = np.concatenate(verts)
+            bounds[str(root.GetPath())] = [verts.min(0), verts.max(0)]
         # 按物理视图中的环境顺序排列
-        paths = env.scene[object_cfg.name].root_physx_view.prim_paths
-        env._object_half_size = torch.tensor([list(order[p]) for p in paths], device=env.device, dtype=torch.float) / 2
-    return env._object_half_size
+        paths = object.root_physx_view.prim_paths
+        env._object_collision_bounds = torch.tensor(np.array([bounds[p] for p in paths]), device=env.device, dtype=torch.float)
+    return env._object_collision_bounds
+
+
+def object_center_pos_w(env: ManagerBasedRLEnv, object_cfg: SceneEntityCfg = SceneEntityCfg("object")) -> torch.Tensor:
+    """物体中心（碰撞网格包围盒中心）的世界坐标 (m): (num_envs, 3)。原点在包围盒中心时与 root_pos_w 相同。"""
+    object: RigidObject = env.scene[object_cfg.name]
+    center_b = object_collision_bounds(env, object_cfg).mean(dim=1)  # 物体坐标系
+    return object.data.root_pos_w + quat_apply(object.data.root_quat_w, center_b)
 
 
 def object_lift_height(env: ManagerBasedRLEnv, object_cfg: SceneEntityCfg = SceneEntityCfg("object")) -> torch.Tensor:
-    """物体中心相对初始（放在桌面上）中心的升高量 (m): (num_envs,)。与 DemoGrasp、RobustDexGrasp 的举起判定相同。"""
+    """物体中心相对初始中心的升高量 (m): (num_envs,)。与 DemoGrasp、RobustDexGrasp 的举起判定相同。
+
+    初始时物体最低点贴在桌面上（set_object_rest_height），默认朝向为单位四元数，重置时只绕竖直轴转，
+    初始中心高 = 默认原点高 + 中心偏移（物体坐标系）的 z。
+    用中心而不用原点：原点在底面的高物体、宽口容器侧倒时原点会升高 14~22 cm，中心只升高约半个高度差。
+    """
     object: RigidObject = env.scene[object_cfg.name]
-    return object.data.root_pos_w[:, 2] - env.scene.env_origins[:, 2] - object.data.default_root_state[:, 2]
+    center_b = object_collision_bounds(env, object_cfg).mean(dim=1)
+    center_z0 = object.data.default_root_state[:, 2] + center_b[:, 2]
+    return object_center_pos_w(env, object_cfg)[:, 2] - env.scene.env_origins[:, 2] - center_z0
 
 
-def _sample_surface_points(root, num_points: int) -> torch.Tensor:
-    """在 root 下所有网格的表面上取 num_points 个点，root 坐标系: (num_points, 3)。"""
+def _object_trimesh(root):
+    """root 下所有网格合并成一个 trimesh 网格，root 坐标系。"""
     import numpy as np
     import trimesh
     from pxr import Usd, UsdGeom
@@ -116,7 +141,15 @@ def _sample_surface_points(root, num_points: int) -> torch.Tensor:
             faces += [(idx[k], idx[k + j], idx[k + j + 1]) for j in range(1, c - 1)]
             k += c
         meshes.append(trimesh.Trimesh(verts, np.array(faces), process=False))
-    dense, _ = trimesh.sample.sample_surface(trimesh.util.concatenate(meshes), 20000, seed=0)
+    return trimesh.util.concatenate(meshes)
+
+
+def _sample_surface_points(mesh, num_points: int) -> torch.Tensor:
+    """在网格 mesh（_object_trimesh 的结果）表面上取 num_points 个点，网格坐标系: (num_points, 3)。"""
+    import numpy as np
+    import trimesh
+
+    dense, _ = trimesh.sample.sample_surface(mesh, 20000, seed=0)
     dense = np.asarray(dense)
     # 固定方向取点：单位球面上均匀分布的 num_points 个方向（斐波那契球），按包围盒归一化后取最接近该方向的表面点。
     # 不同物体的第 k 个点对应同一方位，形状相近的物体得到相近的观测。
@@ -146,10 +179,64 @@ def object_surface_points(
             # 引用的 USD 文件相同即为同种物体
             key = tuple(spec.layer.identifier for spec in prim.GetPrimStack())
             if key not in clouds:
-                clouds[key] = _sample_surface_points(prim, num_points)
+                clouds[key] = _sample_surface_points(_object_trimesh(prim), num_points)
             out.append(clouds[key])
         env._object_surface_points[num_points] = torch.stack(out).to(env.device)
     return env._object_surface_points[num_points]
+
+
+def object_lowest_point_lift(
+    env: ManagerBasedRLEnv, num_points: int = 256, object_cfg: SceneEntityCfg = SceneEntityCfg("object")
+) -> torch.Tensor:
+    """物体最低点相对初始最低点的升高量 (m): (num_envs,)。最低点取 num_points 个表面采样点（同 object_surface_points）中最低的一个。
+
+    物体被推翻、斜立时中心会升高（宽口碗侧立约 7.5 cm），最低点仍贴着桌面为 0；只有整个物体离开桌面才大于 0。
+    初始最低点 = 默认原点高 + 采样点在物体坐标系中的最小 z（默认朝向为单位四元数，重置时只绕竖直轴转），与 object_lift_height 同理。
+    """
+    object: RigidObject = env.scene[object_cfg.name]
+    points = object_surface_points(env, num_points, object_cfg)  # (num_envs, num_points, 3) 物体坐标系
+    quat = object.data.root_quat_w[:, None].expand(-1, points.shape[1], -1)
+    z_w = object.data.root_pos_w[:, None, 2] + quat_apply(quat, points)[..., 2]
+    z0 = object.data.default_root_state[:, 2] + points[..., 2].min(dim=1).values
+    return z_w.min(dim=1).values - env.scene.env_origins[:, 2] - z0
+
+
+def object_visible_center(
+    env: ManagerBasedRLEnv,
+    num_points: int = 200,
+    view_height: float = 0.20,
+    object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
+) -> torch.Tensor:
+    """从物体正上方看到的表面点的均值（可见点中心），物体自身坐标系 (m): (num_envs, 3)。
+
+    仿照 RobustDexGrasp 教师（train.py：从相机位置向物体 200 个点打射线，取与网格的第一个交点为可见点，可见点均值作为物体中心）：
+    视点在包围盒中心正上方 view_height（20 cm），向 num_points 个表面采样点（同 object_surface_points 的取点）
+    打射线，取与网格的第一个交点；没有交点时用包围盒中心。
+    物体默认朝向为单位四元数，重置时只绕竖直轴转，视点在物体坐标系中固定，每种物体只在首次调用时计算一次并缓存。
+    """
+    import numpy as np
+
+    if not hasattr(env, "_object_visible_center"):
+        env._object_visible_center = {}
+    if (num_points, view_height) not in env._object_visible_center:
+        object: RigidObject = env.scene[object_cfg.name]
+        center_b = object_collision_bounds(env, object_cfg).mean(dim=1).cpu().numpy()
+        prims = {str(p.GetPath()): p for p in sim_utils.find_matching_prims(object.cfg.prim_path)}
+        centers, out = {}, []
+        for i, path in enumerate(object.root_physx_view.prim_paths):
+            prim = prims[path]
+            key = tuple(spec.layer.identifier for spec in prim.GetPrimStack())  # 引用的 USD 文件相同即为同种物体
+            if key not in centers:
+                mesh = _object_trimesh(prim)
+                points = _sample_surface_points(mesh, num_points).numpy()
+                eye = center_b[i] + np.array([0.0, 0.0, view_height])
+                dirs = points - eye
+                dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+                hits, _, _ = mesh.ray.intersects_location(np.repeat(eye[None], num_points, 0), dirs, multiple_hits=False)
+                centers[key] = torch.tensor(hits.mean(0) if len(hits) > 0 else center_b[i], dtype=torch.float)
+            out.append(centers[key])
+        env._object_visible_center[(num_points, view_height)] = torch.stack(out).to(env.device)
+    return env._object_visible_center[(num_points, view_height)]
 
 
 
@@ -203,6 +290,20 @@ def joint_target_error(  # 关节目标角与当前角之差（仿照 RobustDexG
     """
     asset: Articulation = env.scene[asset_cfg.name]
     return asset.data.joint_pos_target[:, asset_cfg.joint_ids] - asset.data.joint_pos[:, asset_cfg.joint_ids]
+
+
+def joint_pos_rel_nominal(  # 关节角相对固定初始关节角（教师 gc_r）
+    env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+) -> torch.Tensor:
+    """关节角 - 固定初始关节角 (rad): (num_envs, 关节数)。
+
+    预抓取重置（events.reset_robot_to_pregrasp）把每回合的预抓取关节角写进 default_joint_pos，
+    Isaac Lab 的 joint_pos_rel 会变成相对预抓取的角度，看不到机械臂的绝对姿态；这里改为相对第一次重置前保存的
+    初始关节角 env._nominal_joint_pos（未使用预抓取重置时与 joint_pos_rel 相同）。
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    nominal = getattr(env, "_nominal_joint_pos", asset.data.default_joint_pos)
+    return asset.data.joint_pos[:, asset_cfg.joint_ids] - nominal[:, asset_cfg.joint_ids]
 
 
 ##
@@ -282,6 +383,5 @@ def object_goal_relative_position(  # 目标位置相对物体的位置差
     网络第一层对 x/z 输入的权重一直停在初始值附近，策略只跟随目标 y。
     """
     robot: Articulation = env.scene[robot_cfg.name]
-    object: RigidObject = env.scene[object_cfg.name]
-    object_pos_b, _ = subtract_frame_transforms(robot.data.root_pos_w, robot.data.root_quat_w, object.data.root_pos_w)
+    object_pos_b, _ = subtract_frame_transforms(robot.data.root_pos_w, robot.data.root_quat_w, object_center_pos_w(env, object_cfg))
     return env.command_manager.get_command(command_name)[:, :3] - object_pos_b
