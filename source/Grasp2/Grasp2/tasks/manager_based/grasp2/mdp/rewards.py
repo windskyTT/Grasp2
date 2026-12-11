@@ -26,6 +26,19 @@ if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
 
+def object_is_lifted(
+    env: ManagerBasedRLEnv,
+    min_lift: float,
+    min_low_lift: float = 0.03,
+    object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
+) -> torch.Tensor:
+    """物体是否已抬起: (num_envs,) bool，中心升高 >= min_lift 且最低点升高 >= min_low_lift (m)。
+
+    要求最低点也离桌：HANDAL 的长工具一头着地、另一头翘起约 46° 时，12 种中有 7 种中心升高超过 10 cm。
+    """
+    return (object_lift_height(env, object_cfg) >= min_lift) & (object_lowest_point_lift(env, object_cfg) >= min_low_lift)
+
+
 def object_lift( #物体抬升奖励
     env: ManagerBasedRLEnv,
     min_lift: float,
@@ -34,15 +47,14 @@ def object_lift( #物体抬升奖励
 ) -> torch.Tensor:
     """物体抬升奖励: (num_envs,)，范围 [0, 1]。h 为物体中心升高量，h_low 为物体最低点升高量 (m)。
 
-    h >= min_lift：1（总奖励，与成功标准相同）；否则 partial_ratio * clip(h_low / min_lift, 0, 1)，连续引导往上抬。
-    部分分用最低点而不用中心：推翻、斜立物体时中心会升高、最低点仍贴着桌面，不再得分
-    （2026-12-07_19-39-12 中失败回合的部分抬起分约 2/3 来自斜立，wooden_bowl 91% 的步斜立、中心升高约 6.5 cm）。
-    min_lift 应大于物体在桌面上翻倒、斜立时中心能升高的最大值（HOPE 物体为 3.3 cm，YCB + UniDex 物体约 3.6 cm，tank 竖起；
-    HOT3D、VOMP 的宽口碗侧立时约 7.5 cm，按包围盒估算）。
+    已抬起（object_is_lifted）：1（总奖励）；否则 partial_ratio * (clip(h / min_lift, 0, 1) + clip(h_low / min_lift, 0, 1)) / 2，连续引导往上抬。
+    部分分中心、最低点各占一半：HANDAL 的长工具抬起时先翘起一头，只看最低点时这一步没有引导；
+    只看中心时推翻、斜立物体就能拿到大部分部分分（2026-12-07_19-39-12）。
     """
     lift = object_lift_height(env, object_cfg)
-    low = object_lowest_point_lift(env, object_cfg=object_cfg)
-    return torch.where(lift >= min_lift, 1.0, partial_ratio * (low / min_lift).clamp(0.0, 1.0))
+    low = object_lowest_point_lift(env, object_cfg)
+    partial = 0.5 * ((lift / min_lift).clamp(0.0, 1.0) + (low / min_lift).clamp(0.0, 1.0))
+    return torch.where(object_is_lifted(env, min_lift, object_cfg=object_cfg), 1.0, partial_ratio * partial)
 
 
 def object_goal_distance(  # 目标位置跟踪奖励
@@ -55,7 +67,7 @@ def object_goal_distance(  # 目标位置跟踪奖励
 ) -> torch.Tensor:
     """物体中心到目标位置的距离 d 的 tanh 核奖励 1 - tanh(d / std): (num_envs,)，范围 [0, 1]。
 
-    只在物体中心相对初始升高 >= min_lift 时给分（与 object_lift 的满分条件一致）。不加接触门控（与 object_lift 相同）：
+    只在物体已抬起（object_is_lifted，与 object_lift 的满分条件一致）时给分。不加接触门控（与 object_lift 相同）：
     不握住物体时无法一直保持在 min_lift 以上；手掌不在接触传感器内，门控会让握稳时的得分随指尖接触力忽有忽无。
     """
     robot: RigidObject = env.scene[robot_cfg.name]
@@ -63,7 +75,7 @@ def object_goal_distance(  # 目标位置跟踪奖励
     # 目标位置由机器人根坐标系转换到世界坐标系
     des_pos_w, _ = combine_frame_transforms(robot.data.root_pos_w, robot.data.root_quat_w, command[:, :3])
     distance = torch.norm(des_pos_w - object_center_pos_w(env, object_cfg), dim=1)
-    return (object_lift_height(env, object_cfg) >= min_lift) * (1 - torch.tanh(distance / std))
+    return object_is_lifted(env, min_lift, object_cfg=object_cfg) * (1 - torch.tanh(distance / std))
 
 
 def object_ee_distance( # Franka Panda 末端执行器距离方块有多远，并将距离转换为奖励
@@ -232,7 +244,7 @@ def lifted_arm_posture(  # 抬起后机械臂姿态保持奖励
     asset_cfg: SceneEntityCfg,
     object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
 ) -> torch.Tensor:
-    """物体升高 >= min_lift 时，机械臂各关节离本回合重置关节角（预抓取关节角 default_joint_pos）越近奖励越高: (num_envs,)，范围 [0, 1]。
+    """物体已抬起（object_is_lifted）时，机械臂各关节离本回合重置关节角（预抓取关节角 default_joint_pos）越近奖励越高: (num_envs,)，范围 [0, 1]。
 
     各关节 exp(-(Δq_j / std_j)²) 取平均；未抬起时为 0（正奖励，不会让抬起变得不划算）。
     std 按 asset_cfg.joint_ids 的顺序给出（joint_names=["panda_joint.*"] 时为关节 1~7）。
@@ -243,4 +255,4 @@ def lifted_arm_posture(  # 抬起后机械臂姿态保持奖励
     dq = robot.data.joint_pos[:, ids] - robot.data.default_joint_pos[:, ids]
     sigma = torch.tensor(std, device=dq.device)
     posture = torch.exp(-((dq / sigma) ** 2)).mean(dim=-1)
-    return posture * (object_lift_height(env, object_cfg) >= min_lift).float()
+    return posture * object_is_lifted(env, min_lift, object_cfg=object_cfg)

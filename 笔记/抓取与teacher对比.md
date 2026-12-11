@@ -1,7 +1,7 @@
 # 抓取任务与 RobustDexGrasp teacher 对比
 
 - 本项目：`Isaac-Grasp2-Cube-Franka-Inspire-v0`，代码在 `source/Grasp2/Grasp2/tasks/manager_based/grasp2`（下称 `$T`）。
-- 对应代码版本：2026-12-07_19-39-12 训练时的代码，加上 `笔记/logs日志.md` 待填条目中的修改（预抓取目标中心改为正上方 20 cm 的可见点中心、只从正上方接近、`hand_surface_reaching` / `good_finger_contact` / `finger_horizontal_force` 改为与 teacher 相同的线性形式并删除接触门控和距离门控；抬起相关 4 项奖励与抓取奖励从第 1 轮同时开始；水平力奖励换成逐指对向夹持 `finger_opposition`，`good_finger_contact` 权重保持 1.5、拇指远节权重 12 降到 3；`lifted_arm_posture` 门槛 2 cm 改为 10 cm；部分抬起分改用最低点升高；数据集换成 HANDAL；熵系数 0 改为 0.002）。
+- 对应代码版本：2026-12-07_19-39-12 训练时的代码，加上 `笔记/logs日志.md` 待填条目中的修改（预抓取目标中心改为正上方 20 cm 的可见点中心、只从正上方接近、`hand_surface_reaching` / `good_finger_contact` / `finger_horizontal_force` 改为与 teacher 相同的线性形式并删除接触门控和距离门控；抬起相关 4 项奖励与抓取奖励从第 1 轮同时开始；水平力奖励换成逐指对向夹持 `finger_opposition`（权重 1），`good_finger_contact` 权重保持 1.5、拇指远节权重 12 降到 3；`lifted_arm_posture` 门槛 2 cm 改为 10 cm；部分抬起分改为中心、最低点各占一半，满分、目标跟踪、抬起后姿态都要求最低点离桌 3 cm，升高量从落稳后算起；`object_motion`、`hand_table_proximity`、`finger_press_penalty` 权重下调；数据集换成 HANDAL；熵系数 0 改为 0.002）。
 - teacher：`RobustDexGrasp/raisimGymTorch/raisimGymTorch/env/envs/allegro_teacher`（`Environment.hpp`、`train.py`、`cfgs/cfg_reg.yaml`，以及 `env/RaisimGymVecEnvOther.py`、`helper/initial_pose_final.py`、`env/hardware/`）。
 - 结论列：**相同** = 做法一致；**近似** = 思路相同、细节不同；**不同** = 做法不同；**仅本项目** / **仅 teacher** = 对方没有。
 
@@ -83,10 +83,10 @@
 |---|---|---|---|
 | `hand_surface_reaching`（`hand_object_surface_distance`，−0.5）：Σ 手部 18 个连杆（手掌 + 拇指 5 + 四指各 3）到物体表面最近点距离 × 权重（手掌 0；指尖 ×4、拇指指尖再 ×2，按含手掌的总和归一化后 ×17）；线性、无门控 | `affordance_reward`（0.5）：−Σ 16 个连杆到 affordance 点云最近距离 × finger_weights（指尖 ×4、拇指 ×2，再归一化 ×16）；线性、无门控 | 连杆数 18 / 17；本项目用整个物体表面 256 点，教师只用 affordance 部分 | 相同 |
 | `good_finger_contact`（`finger_link_contact_reward`，1.5）：Σ 每个指节（刚体 + 固定的橡胶垫、指腹、指尖，接触力矢量和 > 1 N）是否接触 × 权重 / Σ 权重；拇指 2、2、3，四指近节 1、远节 3，手掌与 rh_thumb_1 不计 | `affordance_contact_reward`（1.5）：Σ 每个连杆是否接触（冲量 > 0.01 N·s，即 1 N）× 权重 / 13（手掌权重 0，远节 ×3，拇指 ×2，拇指远节再 ×2） | Inspire 四指只有 2 节，少了中节；拇指远节本项目 3、teacher 12（防止只用拇指尖戳物体） | 近似 |
-| `finger_opposition`（`finger_pair_opposition`，3.0）：Σ w_i × max(0, −cos(拇指水平力, 手指 i 水平力)) × min(G_拇指, G_i)，G = clip((\|F_xy\| − 0.3 N) / 0.7 N, 0, 1)；i = 食指、中指、无名指、小指，权重 0.4、0.3、0.2、0.1 | `affordance_impulse_reward`（1.0）：Σ 每个连杆水平冲量截断到 0.1（拇指末 3 段 0.2）× 权重 | teacher 只奖励各连杆水平力大小，不看方向；本项目要求四指分别与拇指对向，并按手指设优先级 | 不同 |
-| `hand_table_proximity`（`hand_table_proximity`，−0.2）：5 个指尖离桌面 < 1 cm 时 −log(h / 1 cm)，h ≥ 2 mm，取平均 | `table_reward`（−0.03）：17 个连杆离桌面 < 2 cm 时 −log(50·h)，h ≥ 2 mm，× finger_weights 求和 | 连杆数、阈值不同 | 近似 |
-| `object_motion`（`object_motion_before_lift`，−1.0）：物体升高 < 2 cm 时，水平线速度 / 0.5 + 角速度 / 5，各截断到 1 | `obj_vel_reward_`（−15）：\|v\|²；`obj_qvel_reward_`（−0.2）：\|ω\|²；无门控 | teacher 用平方、不截断、权重大得多 | 近似 |
-| `finger_press_penalty`（`finger_press_object_on_table`，−2.0）：物体升高 < 2 cm 时手指向下合力超过 1 N 的部分 / 10 N | `push_reward`（系数 0，已关闭）：每个连杆竖直冲量超过阈值的部分 | teacher 实际未使用 | 本项目有，teacher 关闭 |
+| `finger_opposition`（`finger_pair_opposition`，1.0）：Σ w_i × max(0, −cos(拇指水平力, 手指 i 水平力)) × min(G_拇指, G_i)，G = clip((\|F_xy\| − 0.3 N) / 0.7 N, 0, 1)；i = 食指、中指、无名指、小指，权重 0.4、0.3、0.2、0.1 | `affordance_impulse_reward`（1.0）：Σ 每个连杆水平冲量截断到 0.1（拇指末 3 段 0.2）× 权重 | teacher 只奖励各连杆水平力大小，不看方向；本项目要求四指分别与拇指对向，并按手指设优先级 | 不同 |
+| `hand_table_proximity`（`hand_table_proximity`，−0.1）：5 个指尖离桌面 < 1 cm 时 −log(h / 1 cm)，h ≥ 2 mm，取平均 | `table_reward`（−0.03）：17 个连杆离桌面 < 2 cm 时 −log(50·h)，h ≥ 2 mm，× finger_weights 求和 | 连杆数、阈值不同 | 近似 |
+| `object_motion`（`object_motion_before_lift`，−0.7）：物体升高 < 2 cm 时，水平线速度 / 0.5 + 角速度 / 5，各截断到 1 | `obj_vel_reward_`（−15）：\|v\|²；`obj_qvel_reward_`（−0.2）：\|ω\|²；无门控 | teacher 用平方、不截断、权重大得多 | 近似 |
+| `finger_press_penalty`（`finger_press_object_on_table`，−1.0）：物体升高 < 2 cm 时手指向下合力超过 1 N 的部分 / 10 N | `push_reward`（系数 0，已关闭）：每个连杆竖直冲量超过阈值的部分 | teacher 实际未使用 | 本项目有，teacher 关闭 |
 | `arm_contact_penalty`（`undesired_contacts`，−2.0）：panda_link1~7 中接触 > 1 N 的个数（含与任何物体的接触） | `arm_contact_reward`（−0.1）：6 个连杆与桌面 / 物体接触的 0/1 向量取模；`arm_impulse_reward`（−0.1）：冲量取模；`arm_collision_reward`（−1.0）：upper_arm、forearm、wrist_1、wrist_2 的任何接触个数 | teacher 分 3 项 | 近似 |
 | `joint_vel`（`joint_vel_l2_clamped`，−1e-4 → −1e-2 课程）：机械臂速度截断 ±3 后平方和 | `arm_joint_vel_reward_`（−1.0）：机械臂速度平方和，\|v\| > 0.5 的乘 4 | 权重差两个数量级；teacher 超速加重 | 近似 |
 
@@ -95,10 +95,10 @@
 | 本项目奖励项（函数，权重） | 说明 |
 |---|---|
 | `reaching_object`（`object_ee_distance`，1.0） | 抓握中心到物体中心距离，1 − tanh(d / 0.1) |
-| `lifting_object`（`object_lift`，15） | 最低点升高 0~10 cm 给 0~0.4（推翻、斜立时最低点仍贴着桌面，不得分），中心升高 ≥ 10 cm 给 1；teacher 训练不抬起 |
-| `object_goal_tracking`（`object_goal_distance`，16） | 升高 ≥ 10 cm 时 1 − tanh(d / 0.3) |
+| `lifting_object`（`object_lift`，15） | 中心、最低点各升高 0~10 cm 给 0~0.2，中心升高 ≥ 10 cm 且最低点离桌 ≥ 3 cm 给 1；升高量从物体落稳后的高度算起；teacher 训练不抬起 |
+| `object_goal_tracking`（`object_goal_distance`，16） | 抬起（中心升高 ≥ 10 cm 且最低点离桌 ≥ 3 cm）时 1 − tanh(d / 0.3) |
 | `object_goal_tracking_fine_grained`（`object_goal_distance`，5） | 同上，std 0.05 |
-| `lifted_arm_posture`（`lifted_arm_posture`，3） | 升高 ≥ 10 cm 时机械臂关节靠近预抓取角 |
+| `lifted_arm_posture`（`lifted_arm_posture`，3） | 抬起（同上）时机械臂关节靠近预抓取角 |
 | `action_rate`（`action_rate_l2_clamped`，−1e-4 → −1e-2 课程） | 动作变化率平方和，截断 1000 |
 | `arm_posture`（`joint_deviation_l1`，−0.1） | 机械臂关节偏离预抓取角的 L1 |
 | `hand_joint_vel`（`joint_vel_l2_clamped`，−1e-4） | 手部主动关节速度截断 ±10 后平方和 |
@@ -121,7 +121,7 @@
 |---|---|---|
 | 接触门控 | 无（已删除） | 无 |
 | 距离门控 | 无（已删除） | 无 |
-| 抬起阶段门控 | `finger_press_penalty`、`object_motion`：升高 < 2 cm；`object_goal_tracking*`：升高 ≥ 10 cm；`lifted_arm_posture`：升高 ≥ 10 cm | 无（训练中没有抬起阶段） |
+| 抬起阶段门控 | `finger_press_penalty`、`object_motion`：升高 < 2 cm；`object_goal_tracking*`、`lifted_arm_posture`：中心升高 ≥ 10 cm 且最低点离桌 ≥ 3 cm | 无（训练中没有抬起阶段） |
 
 ## 6. 终止条件（terminations）
 
@@ -144,7 +144,7 @@
 
 | 项目 | 本项目 | teacher | 结论 |
 |---|---|---|---|
-| 成功标准 | 回合末物体中心升高 > 10 cm | 回合末物体升高 > 0.1 m（`global_state[:, 107] - obj_pose_reset[:, 2] > 0.1`） | 相同 |
+| 成功标准 | 回合末物体中心升高 > 10 cm（从落稳后的高度算起） | 回合末物体升高 > 0.1 m（`global_state[:, 107] - obj_pose_reset[:, 2] > 0.1`） | 相同 |
 | 抬起方式 | 策略自己抬（训练中有抬起奖励） | 脚本控制机械臂抬起 100 步，手由策略控制 | 不同 |
 
 ## 9. PPO 与网络（`agents/rsl_rl_ppo_cfg.py`、`min_std_actor_critic.py` 对 `train.py`、`algo/ppo/ppo.py`）

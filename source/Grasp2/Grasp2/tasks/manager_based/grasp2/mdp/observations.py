@@ -108,17 +108,45 @@ def object_center_pos_w(env: ManagerBasedRLEnv, object_cfg: SceneEntityCfg = Sce
     return object.data.root_pos_w + quat_apply(object.data.root_quat_w, center_b)
 
 
-def object_lift_height(env: ManagerBasedRLEnv, object_cfg: SceneEntityCfg = SceneEntityCfg("object")) -> torch.Tensor:
-    """物体中心相对初始中心的升高量 (m): (num_envs,)。与 DemoGrasp、RobustDexGrasp 的举起判定相同。
+def object_lowest_point_z(env: ManagerBasedRLEnv, object_cfg: SceneEntityCfg = SceneEntityCfg("object")) -> torch.Tensor:
+    """物体最低点相对环境原点的高度 (m): (num_envs,)。取 256 个表面采样点（同 object_surface_points）中最低的一个。"""
+    object: RigidObject = env.scene[object_cfg.name]
+    points = object_surface_points(env, 256, object_cfg)  # (num_envs, 256, 3) 物体坐标系
+    quat = object.data.root_quat_w[:, None].expand(-1, points.shape[1], -1)
+    z_w = object.data.root_pos_w[:, None, 2] + quat_apply(quat, points)[..., 2]
+    return z_w.min(dim=1).values - env.scene.env_origins[:, 2]
 
-    初始时物体最低点贴在桌面上（set_object_rest_height），默认朝向为单位四元数，重置时只绕竖直轴转，
-    初始中心高 = 默认原点高 + 中心偏移（物体坐标系）的 z。
-    用中心而不用原点：原点在底面的高物体、宽口容器侧倒时原点会升高 14~22 cm，中心只升高约半个高度差。
+
+def object_rest_heights(
+    env: ManagerBasedRLEnv, settle_steps: int = 10, object_cfg: SceneEntityCfg = SceneEntityCfg("object")
+) -> torch.Tensor:
+    """物体在桌面上落稳后的中心高度、最低点高度（相对环境原点，m）: (num_envs, 2)，作为升高量的基准。
+
+    重置后物体会下沉、歪倒再停稳（HANDAL 中心下降 0.2~2.2 cm，ladle 会转约 7°），每回合第 settle_steps 步记录一次
+    （物体第 8 步前都已停稳，手最早约第 20 步才碰到物体）。同一环境的物体固定、重置时只绕竖直轴转，落稳高度每回合相同，
+    记录前沿用上一回合的值；第一次记录前用重置时的高度（默认原点高 + 物体坐标系中的中心 z、最低采样点 z）。
     """
     object: RigidObject = env.scene[object_cfg.name]
-    center_b = object_collision_bounds(env, object_cfg).mean(dim=1)
-    center_z0 = object.data.default_root_state[:, 2] + center_b[:, 2]
-    return object_center_pos_w(env, object_cfg)[:, 2] - env.scene.env_origins[:, 2] - center_z0
+    if not hasattr(env, "_object_rest_heights"):
+        z0 = object.data.default_root_state[:, 2]
+        center_b = object_collision_bounds(env, object_cfg).mean(dim=1)[:, 2]
+        lowest_b = object_surface_points(env, 256, object_cfg)[..., 2].min(dim=1).values
+        env._object_rest_heights = torch.stack([z0 + center_b, z0 + lowest_b], dim=-1)
+    settled = env.episode_length_buf == settle_steps
+    if settled.any():
+        center = object_center_pos_w(env, object_cfg)[:, 2] - env.scene.env_origins[:, 2]
+        now = torch.stack([center, object_lowest_point_z(env, object_cfg)], dim=-1)
+        env._object_rest_heights = torch.where(settled[:, None], now, env._object_rest_heights)
+    return env._object_rest_heights
+
+
+def object_lift_height(env: ManagerBasedRLEnv, object_cfg: SceneEntityCfg = SceneEntityCfg("object")) -> torch.Tensor:
+    """物体中心相对落稳后（见 object_rest_heights）的升高量 (m): (num_envs,)。与 DemoGrasp、RobustDexGrasp 的举起判定相同。
+
+    用中心而不用原点：原点在底面的高物体、宽口容器侧倒时原点会升高 14~22 cm，中心只升高约半个高度差。
+    """
+    center = object_center_pos_w(env, object_cfg)[:, 2] - env.scene.env_origins[:, 2]
+    return center - object_rest_heights(env, object_cfg=object_cfg)[:, 0]
 
 
 def _object_trimesh(root):
@@ -185,20 +213,12 @@ def object_surface_points(
     return env._object_surface_points[num_points]
 
 
-def object_lowest_point_lift(
-    env: ManagerBasedRLEnv, num_points: int = 256, object_cfg: SceneEntityCfg = SceneEntityCfg("object")
-) -> torch.Tensor:
-    """物体最低点相对初始最低点的升高量 (m): (num_envs,)。最低点取 num_points 个表面采样点（同 object_surface_points）中最低的一个。
+def object_lowest_point_lift(env: ManagerBasedRLEnv, object_cfg: SceneEntityCfg = SceneEntityCfg("object")) -> torch.Tensor:
+    """物体最低点相对落稳后（见 object_rest_heights）的升高量 (m): (num_envs,)。
 
-    物体被推翻、斜立时中心会升高（宽口碗侧立约 7.5 cm），最低点仍贴着桌面为 0；只有整个物体离开桌面才大于 0。
-    初始最低点 = 默认原点高 + 采样点在物体坐标系中的最小 z（默认朝向为单位四元数，重置时只绕竖直轴转），与 object_lift_height 同理。
+    物体被推翻、斜立时中心会升高（宽口碗侧立约 7.5 cm），最低点仍贴着桌面约为 0；只有整个物体离开桌面才大于 0。
     """
-    object: RigidObject = env.scene[object_cfg.name]
-    points = object_surface_points(env, num_points, object_cfg)  # (num_envs, num_points, 3) 物体坐标系
-    quat = object.data.root_quat_w[:, None].expand(-1, points.shape[1], -1)
-    z_w = object.data.root_pos_w[:, None, 2] + quat_apply(quat, points)[..., 2]
-    z0 = object.data.default_root_state[:, 2] + points[..., 2].min(dim=1).values
-    return z_w.min(dim=1).values - env.scene.env_origins[:, 2] - z0
+    return object_lowest_point_z(env, object_cfg) - object_rest_heights(env, object_cfg=object_cfg)[:, 1]
 
 
 def object_visible_center(

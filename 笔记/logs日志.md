@@ -261,7 +261,7 @@
 - 验证（删除 max_deviation）：训练 2 轮正常（48 个环境）；Play（24 个环境）机械臂上下限等于软限位，插值靠近后关节角离预抓取 ≤ 0.045 rad；对关节 2 持续给 +1、关节 3 给 -1 动作 100 步，目标角偏离预抓取解达到 ±2.0 rad（原上限 ±1.0 / ±0.8），2/24 个环境关节 2 停在软限位上限。
 - 迭代轮数 12001（命令行设置），从头训练；最后保存 model_12000。
 
-## logs/rsl_rl/franka_inspire/2026-12-09_09-51-55
+## logs/rsl_rl/franka_inspire/2026-12-09_14-54-30
 ### 问题
 2026-12-07_19-39-12（model_12000；视频 `videos/play/model_12000.mp4`）：HOT3D 成功率 33.3%（Play 插值靠近，240 个环境 × 3 回合，seed 1、2 共 1440 次，95% 置信区间 30.9~35.7%；2026-12-07_09-50-30 为 29.7%），训练配置直接从预抓取位姿开始（seed 1）36.1%；逐物体见 `笔记/成功率测试.md`。
 - 训练曲线：第 12000 轮 `lifting_object` 3.6/15、`object_goal_tracking` 2.65/16，均为三次 HOT3D 训练中最高。
@@ -270,6 +270,9 @@
 - 预抓取目标中心用碰撞包围盒中心；教师用从视点向物体打射线得到的 200 个可见点的均值。改为从物体正上方 20 cm 向 200 个表面点打射线的可见点中心。
 - 预抓取接近方向有正上方 0° 和从机器人一侧斜上方 45° 两种（`reset_robot_to_pregrasp` 默认 `approach_tilts_deg=(0, 45)`），改为只从正上方接近。
 - 抓取奖励有距离门控和接触门控，且经过核函数，与教师不同：`hand_surface_reaching` 为 6 个指尖 / 拇指指腹到物体表面距离经 tanh(d / 0.03) 后加权平均，抓握中心离物体中心 < 8 cm 才给分（权重 2）；`good_finger_contact` 为拇指与另一根手指同时接触时为 1 的二值门控（权重 2）；`finger_horizontal_force` 按手指汇总、乘对向系数并乘 `good_finger_contact`（权重 2）。教师 affordance_reward、affordance_contact_reward、affordance_impulse_reward 都是逐连杆线性加权、不门控。改为与教师一致。
+- 抬起奖励第 6000 轮才打开时太晚：按教师形式改完接近、接触奖励后的中间试训，噪声第 2000 轮已锁在下限 0.2，策略只用拇指加一根手指碰物体（第 5250 轮同时接触平均 1.81 根，小指、中指基本张开），之后难以再改抓法。改为抬起奖励与抓取奖励从第 1 轮同时开始。
+- 线性接触奖励鼓励只用拇指戳物体：拇指远节权重占 12/32，多接触一根四指只加 1/32~3/32；该奖励（未乘权重）在戳物体的中间试训中为 0.43，在 2026-12-07_19-39-12 成功抬起时只有 0.35。改为以逐指对向夹持为主。
+- 推翻、斜立刷部分抬起分（`test_tip_lift.py`，2026-12-07_19-39-12 model_12000，96 个环境，seed 1、2）：中心升高 > 5 mm 而最低点 ≤ 5 mm 的斜立步占 21~25%，每步得部分抬起分 0.14~0.15（未乘权重 15）；失败回合每回合抬起分 17~19，约 2/3 来自斜立；wooden_bowl 91% 的步斜立（回合末中心升高 6.5 cm、最低点 0），frozen_waffles、frozen_vegetable_block、foam_roller、megaphone、wooden_spoons 的抬起分 45~98% 来自斜立。比较：物体离桌后才给抬起分（方案 1）与部分分改用最低点升高（方案 2）都使失败回合降到 5~7、成功回合不变（169→169），两者差别很小，方案 2 连续、不需要离桌阈值；有效抓取门控：逐指对向 > 0.05 在成功抬起步打开 98~99%、斜立步 69%，拇指 + 另一根手指 > 1 N 在成功抬起步 84~85%（computer_mouse 50~62%）、斜立步 83~84%，方案 2 之后不再需要。
 
 ### 修改内容（相对 2026-12-07_19-39-12）
 - 预抓取目标中心改为可见点中心：
@@ -277,38 +280,21 @@
   - `mdp/events.py`：`reset_robot_to_pregrasp` 的目标中心由包围盒中心改为 `object_visible_center`；宽度打分仍用完整表面点。`config/franka_inspire/joint_pos_env_cfg.py` 只改注释。
   - 可见点中心相对包围盒中心（物体坐标系 z）：扁物体 +0.4~1.0 cm，ceramic_mug +0.9、dumbbell +1.9、lizard_figurine +3.3、birdhouse +9.1、megaphone +13.8 cm（高物体的目标中心移到顶部附近）；水平偏移 ≤ 0.8 cm。
 - 接近方向：`mdp/events.py` 的 `approach_tilts_deg` 默认值由 `(0.0, 45.0)` 改为 `(0.0,)`，只从正上方接近。
-- 删除距离门控和接触门控，接近、接触、水平力奖励改为与教师相同的线性形式（教师冲量 N·s 换成接触力 N，仿真步长 0.01 s，权重乘 0.01）：
-  - `mdp/rewards.py`：`hand_object_surface_distance` 改为 Σ weights × 各连杆到物体表面最近点距离（不经 tanh、不门控，配合负权重）；新增 `finger_link_contact_reward`（Σ w_g × [指节 g 接触力矢量和 > 1 N] / Σ w）、`finger_link_horizontal_force`（Σ w_g × clamp(指节 g 水平接触力, 0, max_forces[g])）；删除 `good_finger_contact`、`_finger_object_contact`、`_ee_object_distance`（距离门控）、`finger_horizontal_force`（对向系数 + 接触门控）及不再使用的 `finger_contact_state` 导入。
-  - `lift_env_cfg.py`：新增常量 `HAND_LINK_WEIGHTS`（手部 18 个连杆，手掌 0、指尖 ×4、拇指指尖再 ×2，归一化后 ×17）、`FINGER_LINK_GROUPS`（11 个指节：刚体 + 固定的橡胶垫、指腹、指尖）、`FINGER_LINK_WEIGHTS`（拇指 2、2、12，四指近节 1、远节 3）；`hand_surface_reaching` 权重 2.0 → -0.5（18 个连杆，`HAND_LINK_WEIGHTS`）；`good_finger_contact` 改用 `finger_link_contact_reward`，权重 2.0 → 1.5；`finger_horizontal_force` 改用 `finger_link_horizontal_force`，权重 2.0 → 0.01（指节权重 × 12 / 32，上限拇指 3 节 20 N、其余 10 N）。
+- 删除接近、接触奖励的距离门控和接触门控，改为与教师相同的线性形式：
+  - `mdp/rewards.py`：`hand_object_surface_distance` 改为 Σ weights × 各连杆到物体表面最近点距离（不经 tanh、不门控，配合负权重）；新增 `finger_link_contact_reward`（Σ w_g × [指节 g 接触力矢量和 > 1 N] / Σ w）；删除 `good_finger_contact`、`_finger_object_contact`、`_ee_object_distance`（距离门控）及不再使用的 `finger_contact_state` 导入。
+  - `lift_env_cfg.py`：新增常量 `HAND_LINK_WEIGHTS`（手部 18 个连杆，手掌 0、指尖 ×4、拇指指尖再 ×2，归一化后 ×17）、`FINGER_LINK_GROUPS`（11 个指节：刚体 + 固定的橡胶垫、指腹、指尖）、`FINGER_LINK_WEIGHTS`（拇指 2、2、12，四指近节 1、远节 3）；`hand_surface_reaching` 权重 2.0 → -0.5（18 个连杆，`HAND_LINK_WEIGHTS`）；`good_finger_contact` 改用 `finger_link_contact_reward`，权重 2.0 → 0.5（只作早期接近的辅助）。
   - `reaching_object`（tanh 核，不门控）、`hand_table_proximity`、`object_motion`、`arm_contact_penalty` 等其余奖励不变。
-- 验证（`check_changes.py`，48 个环境）：预抓取 IK 收敛 96/96，手掌接近方向全部为竖直（只从正上方）；零动作 60 步 `hand_surface_reaching` 每步 -2.18（预抓取时手在物体上方 25 cm），无接触时 `good_finger_contact`、`finger_horizontal_force` 为 0；训练 2 轮正常。
-
-## logs/rsl_rl/franka_inspire/2026-12-09_14-54-30
-### 问题
-2026-12-09_09-51-55（训练停在 model_5250，抬起奖励第 6000 轮才打开，尚未开始学抬起；视频 `videos/play/rl-video-step-0.mp4`）：
-- 训练曲线：动作噪声第 2000 轮降到下限 0.2；`good_finger_contact` 第 1000 轮后停在 0.45~0.54/1.5、`hand_surface_reaching` 停在 -0.30 左右，不再上升；抬起相关 4 项为 0。checkpoint 中 13 维标准差参数第 1000~2000 轮起为 0.197~0.200、之后不变（`clamp` 截断后梯度为 0，噪声被锁在下限）。
-- 抓取诊断（训练任务，96 个环境，统计后半回合）：拇指远节接触 94%（平均 2.4 N）、无名指远节 57%，食指、中指、小指远节 16%、4%、2%；同时接触的手指平均 1.81 根；小指、中指根部关节闭合度 0.00、0.10（基本张开）；接触奖励（未乘权重）0.437，约等于拇指远节 12/32 + 无名指远节 3/32；物体最大升高 0.4 cm。
-- 对照 2026-12-07_19-39-12 同期 model_5250（在当前环境中测）：拇指远节 76%（3.5 N），四指远节 24~47%，同时接触 2.57 根，小指、中指根部闭合度 0.53、0.34；接触奖励 0.450 相近，但本次接触的手指更少、力更小。
-- 线性接触奖励中拇指远节权重 12/32 占主导，多接触一根四指只加 1/32~3/32，策略只用拇指加一根手指；第 6000 轮打开抬起奖励时噪声已锁在 0.2，难以再改抓法。改为抬起奖励与抓取奖励从第 1 轮同时开始，用抬起直接奖励真正握住物体。
-- 接触奖励测试（`test_opposition.py`，训练任务 96 个环境，逐步计算）：当前线性接触奖励（未乘权重）在只用拇指戳物体的 2026-12-09_09-51-55 model_5250 中为 0.43，在 2026-12-07_19-39-12 model_12000 成功回合抬起 ≥ 5 cm 时只有 0.35，反而奖励戳物体。逐指对向夹持奖励（四指各自与拇指的水平接触力夹角 > 90° 才给分，食指、中指、无名指、小指权重 0.4、0.3、0.2、0.1，拇指与该手指取较小的有效力系数）：合成力下只有拇指、只有四指、五指同向都为 0，拇指 + 食指 0.4、五指对向 1.0。力阈值（最小力 / 饱和力）的影响：
-  - 成功抬起时五指水平力中位数只有 1.96、0.61、0.44、0.40、0.92 N（拇指、食指、中指、无名指、小指）；拇指与食指、中指、无名指都 > 1 N 时 cos 中位数 -0.84~-0.92，99% 夹角 > 90°，对向方向判断有效；小指 cos 中位数 -0.16，常不与拇指对向。
-  - 成功抬起步 / 失败回合后半段 / 戳物体策略：1/3 N 为 0.09 / 0.09 / 0.06（成功与失败分不开）；提高阈值更差：2/5 N 为 0.03 / 0.05 / 0.02，3/8 N 为 0.015 / 0.03 / 0.004（成功低于失败）；降低阈值区分更好：0.5/1.5 N 为 0.21 / 0.13 / 0.13，0.3/1.0 N 为 0.31 / 0.16 / 0.17，0.2/0.8 N 为 0.38 / 0.18 / 0.21。只算水平力即可：拇指接触力水平分量占 0.81~0.92，三维版结果相近。
-- 推翻、斜立刷部分抬起分（`test_tip_lift.py`，2026-12-07_19-39-12 model_12000，96 个环境，seed 1、2）：中心升高 > 5 mm 而最低点 ≤ 5 mm 的斜立步占 21~25%，每步得部分抬起分 0.14~0.15（未乘权重 15）；失败回合每回合抬起分 17~19，约 2/3 来自斜立；wooden_bowl 91% 的步斜立（回合末中心升高 6.5 cm、最低点 0），frozen_waffles、frozen_vegetable_block、foam_roller、megaphone、wooden_spoons 的抬起分 45~98% 来自斜立。比较：物体离桌后才给抬起分（方案 1）与部分分改用最低点升高（方案 2）都使失败回合降到 5~7、成功回合不变（169→169），两者差别很小，方案 2 连续、不需要离桌阈值；有效抓取门控：逐指对向 > 0.05 在成功抬起步打开 98~99%、斜立步 69%，拇指 + 另一根手指 > 1 N 在成功抬起步 84~85%（computer_mouse 50~62%）、斜立步 83~84%，方案 2 之后不再需要。
-
-### 修改内容（相对 2026-12-09_09-51-55）
-- `lift_env_cfg.py`：`lifting_object`、`object_goal_tracking`、`object_goal_tracking_fine_grained`、`lifted_arm_posture` 的权重由 0 直接改为 15、16、5、3，从第 1 轮生效；删除 `CurriculumCfg` 中这 4 项课程（原第 6000~7000 轮由 0 线性升到上述值），课程只剩 `action_rate`、`joint_vel`（第 2000~4000 轮）。参数不变：`lifting_object` 升高 0~10 cm 给 0~0.4 分（`partial_ratio` 0.4），`lifted_arm_posture` 升高 ≥ 2 cm 给分。
-- `agents/rsl_rl_ppo_cfg.py`：只改 `max_iterations` 注释，仍为 12000 轮。
-- 验证：建环境后第 0 步与 30 步后 4 项权重均为 15、16、5、3，课程项只有 `action_rate`、`joint_vel`；训练 2 轮正常。
-- 接触奖励改为逐指对向夹持：
-  - `mdp/rewards.py`：新增 `finger_pair_opposition`（Σ w_i × max(0, -cos(拇指水平力, 手指 i 水平力)) × min(G_拇指, G_i)，G = clip((|F_xy| - 0.3 N) / 0.7 N, 0, 1)；手指 f 的力为名称以 rh_<f>_ 开头的所有连杆接触力（法向 + 摩擦）之和；默认 `weights=(0.4, 0.3, 0.2, 0.1)`、`min_force=0.3`、`full_force=1.0`）；删除 `finger_link_horizontal_force`。
-  - `lift_env_cfg.py`：奖励项 `finger_horizontal_force`（`finger_link_horizontal_force`，0.01）替换为 `finger_opposition`（`finger_pair_opposition`，3.0）；`good_finger_contact` 权重 1.5 → 0.5（只作早期接近的辅助）。
-  - 验证：在 2026-12-07_19-39-12 model_12000 的 rollout 中，函数与测试公式（0.3/1.0 N）逐步完全一致（最大差 0），平均 0.187、最大 0.962，70% 的步 > 0；奖励管理器中 `good_finger_contact` 0.5、`finger_opposition` 3.0；训练 2 轮正常。
+- 对向夹持改为逐指：`finger_horizontal_force`（权重 2.0，按手指汇总、乘接触门控）替换为 `finger_opposition`（`finger_pair_opposition`，权重 3.0）。
+  - `mdp/rewards.py`：新增 `finger_pair_opposition`（Σ w_i × max(0, -cos(拇指水平力, 手指 i 水平力)) × min(G_拇指, G_i)，G = clip((|F_xy| - 0.3 N) / 0.7 N, 0, 1)；手指 f 的力为名称以 rh_<f>_ 开头的所有连杆接触力（法向 + 摩擦）之和；默认 `weights=(0.4, 0.3, 0.2, 0.1)`、`min_force=0.3`、`full_force=1.0`）；删除 `finger_horizontal_force`。
+  - 力阈值取 0.3 / 1.0 N 的依据（2026-12-07_19-39-12 model_12000，成功抬起步 / 失败回合后半段得分）：0.3/1.0 N 为 0.31 / 0.16，1/3 N 为 0.09 / 0.09，更高时成功反而低于失败。成功抬起时拇指与食指、中指、无名指都 > 1 N 时 99% 夹角 > 90°，对向方向判断有效。
+- 抬起奖励从第 1 轮生效（`lift_env_cfg.py`）：`lifting_object`、`object_goal_tracking`、`object_goal_tracking_fine_grained`、`lifted_arm_posture` 的权重由 0 直接改为 15、16、5、3；删除 `CurriculumCfg` 中这 4 项课程（原第 6000~7000 轮由 0 线性升到上述值），课程只剩 `action_rate`、`joint_vel`（第 2000~4000 轮）。
 - 抬起部分分改用最低点升高（推翻、斜立不再得分）：
   - `mdp/observations.py`：新增 `object_lowest_point_lift`（256 个表面采样点中最低点相对初始最低点的升高量；初始最低点 = 默认原点高 + 采样点在物体坐标系中的最小 z）。
   - `mdp/rewards.py`：`object_lift` 中心升高 ≥ `min_lift` 仍给 1；否则由 `partial_ratio` × clip(中心升高 / `min_lift`) 改为 `partial_ratio` × clip(最低点升高 / `min_lift`)。`lift_env_cfg.py` 只改注释，参数不变（`min_lift` 0.10、`partial_ratio` 0.4）。
   - 验证（`check_lowest_lift.py`，2026-12-07_19-39-12 model_12000，96 个环境）：静止时 12 种物体最低点升高均为 -2.9 mm（与中心升高相同，接触下沉，截断为 0）；斜立步部分分 0.141 → 0.001；每回合抬起分成功回合 166.7 → 165.9、失败回合 17.0 → 5.1；奖励管理器中权重 15；训练 2 轮正常。
+- 验证：预抓取 IK 收敛 96/96，手掌接近方向全部竖直；零动作 60 步 `hand_surface_reaching` 每步 -2.18、无接触时接触奖励为 0；建环境后 4 项抬起权重为 15、16、5、3；`finger_pair_opposition` 与测试公式逐步一致（最大差 0）；训练 2 轮正常。
 
-## （下一次训练，run 名称待填）
+## logs/rsl_rl/franka_inspire/2026-12-10_23-28-51
 ### 问题
 2026-12-09_14-54-30（model_12000；视频 `videos/play/model_12000.mp4`）：HOT3D 成功率 31.1%（Play，240 个环境 × 3 回合，seed 1、2 共 1440 次，95% 置信区间 28.8~33.5%），与 2026-12-07_19-39-12 的 33.3% 没有明显差别；中途升高 > 10 cm 38.1%。
 - 逐物体：wooden_bowl 85.0%、glasses 70.0%、ceramic_mug 68.3%、dumbbell 67.5%、computer_mouse 65.8%、lizard_figurine 15.0%、foam_roller 1.7%，其余 5 种 0%。
@@ -318,8 +304,23 @@
 
 ### 修改内容（相对 2026-12-09_14-54-30）
 - 数据集由 HOT3D 换成 HANDAL（12 个工具）：`config/franka_inspire/joint_pos_env_cfg.py` 的 `OBJECT_DATASET` 由 `"hot3d"` 改为 `"handal"`。
-- 验证（96 个环境）：12 种物体均正常加载，质量 50~250 g，厚 1.1~6.2 cm；预抓取到位 95/96；零动作 100 步物体稳定（水平位移 ≤ 3 mm），ladle 落稳时转 7.4°、中心下降 2.2 cm；训练 2 轮正常。
+  - 验证（96 个环境）：12 种物体均正常加载，质量 50~250 g，厚 1.1~6.2 cm；预抓取到位 95/96；零动作 100 步物体稳定（水平位移 ≤ 3 mm），ladle 落稳时转 7.4°、中心下降 2.2 cm。
 - 扁物体只悬停不碰：`good_finger_contact` 权重 0.5 → 1.5，`FINGER_LINK_WEIGHTS` 拇指远节 12 → 3（`lift_env_cfg.py`）。
-- 推翻、斜立刷姿态分：`lifted_arm_posture` 的 `min_lift` 2 cm → 10 cm（与成功标准相同）。
+- 其他奖励权重（`lift_env_cfg.py`）：
+  - `finger_opposition` 3 → 1：它只看水平力、不要求抬起，权重 3 的中间试训停在桌上夹物体，成功率 0.07%。
+  - 适配 HANDAL 的低物体、长工具：`object_motion` −1 → −0.7，`hand_table_proximity` −0.2 → −0.1，`finger_press_penalty` −2 → −1。
+- `lifting_object`：部分分由只看最低点改为中心、最低点各占一半；满分要求中心升高 ≥ 10 cm 且最低点离桌 ≥ 3 cm（`mdp/rewards.py` 的 `object_lift`）。
+- 推翻、斜立或一头着地刷分：`lifted_arm_posture` 的 `min_lift` 2 cm → 10 cm（与成功标准相同）；`object_goal_tracking`、`object_goal_tracking_fine_grained`、`lifted_arm_posture` 与 `lifting_object` 满分条件共用 `object_is_lifted`（最低点离桌 ≥ 3 cm）。长工具一头着地翘起约 46° 时，12 种中有 7 种中心超过 10 cm，原来照样给分。
+- 高度基准从物体落稳后的高度算起：每回合第 10 步记录（`mdp/observations.py` 的 `object_rest_heights`）。原来从下沉前算起，重置后中心会下降 0.2~2.2 cm（ladle 最多）；物体第 8 步前停稳，手最早第 21 步碰到物体。
 - 动作噪声过早降到下限：`entropy_coef` 0 → 0.002（`rsl_rl_ppo_cfg.py`）；`MinStdActorCritic` 改为限制标准差参数本身，到下限后梯度不断（`min_std_actor_critic.py`）。
-  - 短训练对比（1024 个环境 × 500 轮，1 个 seed，初始 0.5）结束时平均标准差：原设置 0.31、只修正梯度 0.32、再加熵系数 0.002 为 0.51、0.005 为 0.91（手到上限 1.0）。各方案都还没学会抬起，对成功率的影响待正式训练确认。
+- 训练轮数 20001（命令行设置）。
+- 验证：第 10 步起升高量为 0；整体抬 2 / 5 / 11 cm 得 0.08 / 0.2 / 1；一头着地翘 0.8 rad 时抬起分最多 0.2（满分 1），跟踪、姿态分为 0；试训 30 轮正常。
+
+## （下一次训练，run 名称待填）
+### 问题
+2026-12-10_23-28-51（model_20000；视频 `videos/play/model_20000.mp4`）：HANDAL 成功率 67.4%（Play，240 个环境 × 3 回合，seed 1、2 共 1440 次）；2026-12-09_14-54-30 不训练直接测 HANDAL 为 4.6%（480 次）。再要求回合末最低点离桌 > 3 cm 为 66.2%。
+- 后 8000 轮没有明显提升：model_12000 为 69.6%（480 次）。
+- 抓起后掉落，占 16.2%：233 次中 100 次已握住 75 步以上。第 229 步仍握住时，除拇指外只有 0~1 根手指接触（> 1 N）的后来丢失 21%，2 根以上 4.7%（未排除物体不同的影响）。
+- 始终没抬起，占 16.4%，其中 85% 是 spoon_2（成功率 1.7%）和 spoon（20.8%）。
+- 动作噪声过大：标准差从第 3000 轮起手部到上限 1.0，末期机械臂 0.73~1.0；策略均值也大多超出 ±1（手指 79~96% 的步数），手指接近“全速开 / 全速合”。是否影响成功率未验证。
+- `object_dropping` 提前终止 3.1%。

@@ -230,8 +230,8 @@ class RewardsCfg:
 
     reaching_object = RewTerm(func=mdp.object_ee_distance, params={"std": 0.1}, weight=1.0) #接近物体奖励
 
-    # 物体抬升奖励（抓起并保持）：物体最低点相对初始升高 0~10 cm 连续给 0~0.4 分，中心升高达到 10 cm 后给满分 1 分（乘以权重），再往上不加分。
-    # 部分分用最低点：推翻、斜立物体时中心升高但最低点仍贴着桌面，不得分（见 mdp.object_lift）。
+    # 物体抬升奖励（抓起并保持）：中心、最低点相对落稳后升高 0~10 cm 各连续给 0~0.2 分，中心升高达到 10 cm 且最低点离桌 3 cm 后给满分 1 分（乘以权重），再往上不加分。
+    # 部分分中心、最低点各占一半：长工具抬起时先翘起一头，也有引导；满分要求最低点离桌，一头着地不算（见 mdp.object_lift）。
     # 与抓取奖励同时从第 1 轮开始（2026-12-09_09-51-55 前为第 6000~7000 轮由课程从 0 线性升到 15）。
     # 成功标准仿照 RobustDexGrasp：升高超过 10 cm 并保持到回合结束
     lifting_object = RewTerm(
@@ -240,7 +240,7 @@ class RewardsCfg:
         weight=15.0,
     )
 
-    # 目标位置跟踪：物体升高 >= 10 cm 时，按物体到目标的距离给 1 - tanh(d / std)；与 lifting_object 一样不加接触门控。
+    # 目标位置跟踪：物体抬起（中心升高 >= 10 cm 且最低点离桌 3 cm，同 lifting_object 的满分条件）时，按物体到目标的距离给 1 - tanh(d / std)；与 lifting_object 一样不加接触门控。
     # 粗跟踪 std 0.3 m、精细跟踪 std 0.05 m；与抬起奖励一样从第 1 轮开始
     object_goal_tracking = RewTerm(
         func=mdp.object_goal_distance,
@@ -253,7 +253,7 @@ class RewardsCfg:
         weight=5.0,
     )
 
-    # 抬起后姿态保持：物体升高 >= 10 cm 时（与成功标准相同；2 cm 时推翻、斜立物体也能得分），机械臂 7 个关节离本回合预抓取关节角越近奖励越高，各关节 exp(-(Δq / std)²) 取平均（0~1）。
+    # 抬起后姿态保持：物体抬起（中心升高 >= 10 cm 且最低点离桌 3 cm；只要求升高 2 cm 时推翻、斜立物体也能得分）时，机械臂 7 个关节离本回合预抓取关节角越近奖励越高，各关节 exp(-(Δq / std)²) 取平均（0~1）。
     # std 关节 1~4 为 0.5 rad、手腕 5~7 为 0.8 rad。2026-12-07_09-50-30 抬起后手腕关节 5、7 平均转 2.47、2.10 rad、手心朝上；
     # 关节 1~4 防止删除 max_deviation 后机械臂“倒下”。正奖励，未抬起时为 0，不会让抬起变得不划算；
     # 权重 3（小于 lifting_object 的 15），与抬起奖励一样从第 1 轮开始
@@ -304,20 +304,21 @@ class RewardsCfg:
     # 四指与拇指对向夹持（替换原 finger_horizontal_force：教师 affordance_impulse_reward 的逐指节水平力）：
     # Σ w_i × 对向系数 × 有效力系数，i = 食指、中指、无名指、小指，权重 0.4、0.3、0.2、0.1（食指 > 中指 > 无名指 > 小指），范围 [0, 1]；
     # 对向系数 max(0, -cos(拇指水平力, 手指水平力))，有效力系数 min(拇指, 手指) 的 clip((|F_xy| - 0.3 N) / 0.7 N, 0, 1)。见 mdp.finger_pair_opposition
-    finger_opposition = RewTerm(func=mdp.finger_pair_opposition, weight=3.0)
+    # 2026-12-10_10-52-54 中权重 3 时夹在桌上不抬每步就得 1.65，成功率 0%，降到 1
+    finger_opposition = RewTerm(func=mdp.finger_pair_opposition, weight=1.0)
 
     # 按压惩罚：物体升高 < 2 cm 时，手指对物体的向下合力超过 1 N 的部分（10 N 封顶，每步 0~1）。
-    # 2026-11-30_16-35-11 的策略从上方以 37~68 N 按住物体不抬起
+    # 2026-11-30_16-35-11 的策略从上方以 37~68 N 按住物体不抬起。HANDAL 物体低、只能从上往下抓，权重 -2 → -1
     finger_press_penalty = RewTerm(
         func=mdp.finger_press_object_on_table,
-        weight=-2.0,
+        weight=-1.0,
         params={"on_table_lift": 0.02, "force_deadband": 1.0, "max_force": 10.0, "sensor_cfg": SceneEntityCfg("finger_object_contact")},
     )
 
-    # 手离桌面太近（仿照 RobustDexGrasp 的 table_reward）：5 个指尖离桌面 < 1 cm 时按 -log(h / 1 cm) 惩罚（h 截断到 ≥ 2 mm），取平均
+    # 手离桌面太近（仿照 RobustDexGrasp 的 table_reward）：5 个指尖离桌面 < 1 cm 时按 -log(h / 1 cm) 惩罚（h 截断到 ≥ 2 mm），取平均。HANDAL 物体低，权重 -0.2 → -0.1
     hand_table_proximity = RewTerm(
         func=mdp.hand_table_proximity,
-        weight=-0.2,
+        weight=-0.1,
         params={
             "min_height": 0.002,
             "max_height": 0.01,
@@ -328,10 +329,10 @@ class RewardsCfg:
     )
 
     # 抬起前物体运动惩罚（仿照 RobustDexGrasp）：物体升高 < 2 cm 时，水平线速度（0.5 m/s 封顶）与角速度（5 rad/s 封顶）
-    # 归一化后求和（每步 0~2），抑制抓起前推、拍、碰倒物体
+    # 归一化后求和（每步 0~2），抑制抓起前推、拍、碰倒物体。HANDAL 的长工具抬起时先翘起一头也会扣分，权重 -1 → -0.7
     object_motion = RewTerm(
         func=mdp.object_motion_before_lift,
-        weight=-1.0,
+        weight=-0.7,
         params={"on_table_lift": 0.02, "max_lin_vel": 0.5, "max_ang_vel": 5.0},
     )
 
