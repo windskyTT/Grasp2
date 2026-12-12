@@ -316,7 +316,7 @@
 - 训练轮数 20001（命令行设置）。
 - 验证：第 10 步起升高量为 0；整体抬 2 / 5 / 11 cm 得 0.08 / 0.2 / 1；一头着地翘 0.8 rad 时抬起分最多 0.2（满分 1），跟踪、姿态分为 0；试训 30 轮正常。
 
-## （下一次训练，run 名称待填）
+## logs/rsl_rl/franka_inspire/2026-12-11_17-18-52
 ### 问题
 2026-12-10_23-28-51（model_20000；视频 `videos/play/model_20000.mp4`）：HANDAL 成功率 67.4%（Play，240 个环境 × 3 回合，seed 1、2 共 1440 次）；2026-12-09_14-54-30 不训练直接测 HANDAL 为 4.6%（480 次）。再要求回合末最低点离桌 > 3 cm 为 66.2%。
 - 后 8000 轮没有明显提升：model_12000 为 69.6%（480 次）。
@@ -324,3 +324,20 @@
 - 始终没抬起，占 16.4%，其中 85% 是 spoon_2（成功率 1.7%）和 spoon（20.8%）。
 - 动作噪声过大：标准差从第 3000 轮起手部到上限 1.0，末期机械臂 0.73~1.0；策略均值也大多超出 ±1（手指 79~96% 的步数），手指接近“全速开 / 全速合”。是否影响成功率未验证。
 - `object_dropping` 提前终止 3.1%。
+
+### 修改内容（相对 2026-12-10_23-28-51）
+- 数据集由 HANDAL 换成 VOMP（13 个物体）：`config/franka_inspire/joint_pos_env_cfg.py` 的 `OBJECT_DATASET` 由 `"handal"` 改为 `"vomp"`。
+  - 验证：13 种物体均正常加载，质量 33~250 g；预抓取 IK 全部收敛；零动作 100 步物体稳定（水平位移 ≤ 2 mm）；2048 个环境试训 8 轮正常。
+  - 2026-12-10_23-28-51 的模型不训练直接测 VOMP 约 29%（260 次）；gardenplanter_large（45×45×48 cm）、seahorn_vase（34×34×37 cm）、utilitybucket_a01（34×33×26 cm）、spatula_18、spatula_05 均为 0%。
+- PhysX 报错 `totalAggregatePairsCapacity` 不足（VOMP 大物体多，上限 16384，第 24 轮起每轮超出，会漏算部分碰撞）：`lift_env_cfg.py` 删除 `gpu_total_aggregate_pairs_capacity = 16 * 1024`，用 Isaac Lab 默认值 2097152。
+  - 验证：2048 个环境试训 190 轮没有报错，显存约 3.3 GB。
+- 训练轮数 12001（配置默认值，不再用命令行设置）。
+
+## （下一次训练，run 名称待填）
+### 问题
+2026-12-11_17-18-52（model_12000；视频 `videos/play/model_12000.mp4`，特写 `model_12000_pumpkinsmall`、`_spatula_03`、`_spoon_big`、`_seahorn_vase`、`_blackandbrassbowl_large`）：VOMP 成功率 19.0%（Play，260 个环境 × 3 回合，seed 1 共 780 次），再要求最低点离桌 > 3 cm 也是 19.0%；比 2026-12-10_23-28-51 的模型不训练直接测 VOMP 还低。
+- 逐物体：blackandbrassbowl_large 76.7%、serving_bowl 70.0%、bin_a01 58.3%、utilitybucket_a01 40.0%、gardenplanter_large 1.7%，其余 8 种 0%。pumpkinsmall、pumpkinlarge 在 2026-12-10_23-28-51 的模型上为 100%、90%，这次为 0%。
+- 训练中一直没学会小物体、扁物体：model_2000 13.1%、model_6000 20.4%（各 260 次），南瓜、勺、叉、锅铲在三个 checkpoint 中都接近 0%。
+- 只学会钩住边缘翻起：碗、桶靠手指钩住边缘竖着拎起。小物体、扁物体上第 129 步手掌到物体中心 13~15 cm（2026-12-10_23-28-51 在 HANDAL 上成功时约 11 cm），手指接触率 0~10%；视频中手压在南瓜顶上，锅铲柄从手指间穿过，手指没有合拢。
+- 动作噪声：第 4000 轮起 13 维标准差全部到上限 1.0，包括机械臂。
+- gardenplanter_large、seahorn_vase 手只能按在口沿上，把物体推倒。

@@ -420,5 +420,4 @@ class LiftEnvCfg(ManagerBasedRLEnvCfg):
         self.sim.physx.bounce_threshold_velocity = 0.01 # 再次赋值为 0.01 m/s，覆盖上一行
         # GPU碰撞资源容量
         self.sim.physx.gpu_found_lost_aggregate_pairs_capacity = 1024 * 1024 * 4 # 设置 GPU 碰撞相关的 found/lost aggregate pairs 容量为 4,194,304
-        self.sim.physx.gpu_total_aggregate_pairs_capacity = 16 * 1024 # 设置 GPU aggregate pairs 总容量为 16,384
         self.sim.physx.friction_correlation_distance = 0.00625 # 设置摩擦接触关联距离参数为 0.00625 m

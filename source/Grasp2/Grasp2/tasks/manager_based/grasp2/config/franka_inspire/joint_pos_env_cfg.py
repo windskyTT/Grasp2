@@ -37,7 +37,7 @@ from Grasp2.robots.frank_inspire import (  # isort: skip
 FRANKA_INSPIRE_DG_USD_PATH = FRANKA_INSPIRE_USD_PATH.replace("franka_inspire/franka_inspire.usd", "franka_inspire_dg/franka_inspire_dg.usd")
 
 # 抓取物体数据集（见 object_datasets.py：hope、ycb_unidex、hot3d、handal、vomp）
-OBJECT_DATASET = "handal"
+OBJECT_DATASET = "vomp"
 
 # 机械臂初始关节角（按 docs/L形_insprie.png；预抓取 IK 的起点、play 插值靠近的起点，观测 joint_pos 的参考）：肩后仰、肘在底座后上方、前臂向前伸展；
 # j3=j5=0 且 j6=j2-j4，panda_link8 的 z 轴竖直向下——手掌朝下、手指水平朝前，抓握中心（拇指与食指对夹点）约在 (0.61, 0.05, 0.43) m。
